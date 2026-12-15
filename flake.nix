@@ -74,8 +74,25 @@
           zstd
           buf
         ];
+        # rust-overlay's macOS cargo is a wrapper that exports DYLD_LIBRARY_PATH
+        # for Nix's libcurl. Every process Cargo starts inherits it, and any
+        # DYLD_* variable makes dyld skip its prebuilt launch closures. That adds
+        # ~25 ms to every rustc, build script, and test process, more than
+        # doubling the CPU time of the workspace tests. The real binary links
+        # the system libcurl, as rustup's cargo does, so the shells run it directly.
+        devShellRust =
+          pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin (
+            pkgs.runCommand "cargo-without-dyld-library-path" { } ''
+              real=$(grep -oE '/nix/store/[^" ]+/bin/cargo' ${rustToolchain}/bin/cargo | tail -n 1)
+              test -x "$real"
+              mkdir -p "$out/bin"
+              printf '#!/bin/sh\nexec %s "$@"\n' "$real" > "$out/bin/cargo"
+              chmod +x "$out/bin/cargo"
+            ''
+          )
+          ++ [ rustToolchain ];
         commonDevShell = {
-          packages = [ rustToolchain ] ++ commonDevShellPackages;
+          packages = devShellRust ++ commonDevShellPackages;
           env = pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (builtins.attrValues toolchains);
         };
         treefmtEval = treefmt-nix.lib.evalModule pkgs {
@@ -199,8 +216,7 @@
           # AWS-LC build. The release toolchains expose an unprefixed system
           # AWS-LC libcrypto/libssl that collides with OpenSSL when both link.
           crypto = pkgs.mkShell {
-            packages = [
-              rustToolchain
+            packages = devShellRust ++ [
               pkgs.cmakeMinimal
               pkgs.pkg-config
               pkgs.uv
