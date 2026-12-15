@@ -476,6 +476,15 @@ the same sandbox to verify that its new generation rejects the retired CA.
 The upstream fixture must receive a TLS `unknown_ca` alert and no HTTP request
 for that attempt, so a DNS, policy, or transport failure cannot satisfy the test.
 
+Logging compatibility runs in `drivers/kubernetes/logging` with the `k3s` and
+`k3s-shared-supervisor` installers. The destructive
+`destructive/kubernetes-logging` suite uses `k3s-shared-supervisor` to verify
+history and cursor retention across gateway and supervisor restarts, and mirror
+recovery after supervisor replacement. It uses `OPENSHELL_TEST_KILL_CONTAINER`
+to restart a container in place. Run the local Helm equivalents with
+`mise run e2e:kubernetes:logging-compatibility` and
+`mise run e2e:kubernetes:logging`.
+
 ### E2E Python image (`tests/workload/`)
 
 `tasks/scripts/e2e-build-workload.sh` builds `openshell/e2e-python:dev` from
