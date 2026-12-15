@@ -325,11 +325,18 @@ jobs:
             && '[{
               "platform": {"runner":"macos-15-xlarge","system":"aarch64-darwin"},
               "suite": {"label":"checks","checks":["system_ca_roots","lint","test"]},
-              "timeout_minutes": 90
+              "timeout_minutes": 90,
+              "test_threads": "10"
             }]'
             || '[]') }}
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes || 45 }}
+    env:
+      # Give the test and example workspaces that share target/ the root
+      # workspace's dev profile, so they reuse its dependency builds. Keep in
+      # step with rust-cache.yml and [profile.dev] in Cargo.toml.
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_DEV_PACKAGE_SHA2_OPT_LEVEL: "3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -471,6 +478,9 @@ jobs:
           # Share the root target directory across sub-workspaces without changing the setup-rust cache key.
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           OPENSHELL_TELEMETRY_ENABLED: "false"
+          # Most tests wait on I/O and timers, so the 5-vCPU macOS runner
+          # finishes sooner with more threads than CPUs.
+          NEXTEST_TEST_THREADS: ${{ matrix.test_threads || 'num-cpus' }}
         run: |
           cargo nextest run --locked --profile ci --workspace --features openshell-server/test-support,experimental
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path examples/supervisor-middleware-content-guard/Cargo.toml
