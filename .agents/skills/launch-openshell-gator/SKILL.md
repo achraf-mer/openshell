@@ -490,7 +490,11 @@ Gator may recover by using supported `gh pr view` fields plus REST calls. If it 
 
 ### Same-SHA Duplicate Guard Blocks A Needed Comment
 
-The wrapper blocks duplicate same-head dispositions from the active GitHub identity. A relaunch with the same identity should not post again for the same SHA unless one of these applies:
+The wrapper blocks duplicate same-head code-review dispositions from the active
+GitHub identity. Material changes to outstanding actions use the gate's
+`Gator Status Update` snapshot format on the same SHA; unchanged snapshots stay
+silent. These updates neither rerun review nor reset budgets. For another
+code-review disposition on the same SHA, one of these must apply:
 
 - Maintainer explicitly requests a same-SHA public response.
 - The PR is merged or closed and needs terminal cleanup.

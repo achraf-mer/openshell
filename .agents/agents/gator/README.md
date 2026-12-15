@@ -113,7 +113,13 @@ The launcher:
 - Enables `agent_policy_proposals_enabled` and `proposal_approval_mode=auto` on the gator sandbox only. Gateway-global values for these keys take precedence; the launcher does not change them.
 - Uses the gator image policy copied to `/etc/openshell/policy.yaml`.
 - Installs the Gator `gh` wrapper to check same-head history, prevent duplicate dispositions, and require versioned review payloads. It deduplicates App approvals separately from code-review comments.
+  Material changes to outstanding actions produce a separate status comment,
+  even on the same head. The wrapper suppresses unchanged status snapshots
+  without rerunning code review or resetting review budgets.
 - Installs `gator/bin/review-feedback-ledger` as `/usr/local/bin/review-feedback-ledger` so reviews receive tree- and patch-aware scope, prior summaries and findings, resolution state, convergence telemetry, and the three-round Warning budget.
+  The ledger verifies repository permissions for thread participants, including
+  PR authors, so maintainer acceptance can waive a finding without another
+  maintainer's approval. Unavailable permissions remain unknown.
   Patch identity uses fetched merge-base/head trees in a temporary bare Git
   repository, avoiding GitHub's full-diff size limit without checking out PR
   code. If those trees cannot be fetched, the ledger retains feedback and

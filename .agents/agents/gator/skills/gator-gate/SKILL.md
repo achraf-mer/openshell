@@ -93,11 +93,11 @@ All comments posted by this skill must begin with this marker:
 > **gator-agent**
 ```
 
-Use one canonical gator disposition per issue or PR head SHA for baseline review and status summaries. A disposition may be one issue comment or one submitted GitHub review. A submitted review, including its summary body and every inline comment in its `comments` array, counts as one disposition for the head SHA; do not count its inline comments separately. A rate-limited TTL state nudge is not a disposition: it may be posted on an unchanged SHA to request the already-known next human action, but never to restate findings, report CI, or re-review.
+Use one canonical gator disposition per issue or PR head SHA for baseline review. A disposition may be one issue comment or one submitted GitHub review. A submitted review, including its summary body and every inline comment in its `comments` array, counts as one disposition for the head SHA; do not count its inline comments separately. Material status updates and rate-limited TTL state nudges are not review dispositions and may be posted on an unchanged SHA under the rules below.
 
 For a PR review with any actionable line-specific finding that can be anchored to the current diff, use one batched GitHub review rather than an issue comment or standalone inline-comment requests. Begin the review summary and every inline comment body with the gator marker. Include the head SHA in the review summary so the wrapper can enforce the one-disposition rule. Do not post line comments individually through `POST /pulls/<pr>/comments`; a partially submitted set is not an acceptable baseline disposition.
 
-Edit a canonical issue comment only for housekeeping updates that do not respond to new human activity. GitHub reviews and their inline comments are immutable after submission; correct them only through a new-head review or an explicit same-SHA maintainer override.
+Edit a canonical issue comment only for housekeeping updates that do not respond to new human activity. Preserve submitted review history; acknowledge changed finding dispositions in a status update, not a repeat review.
 
 When gator is continuing a conversation after a human comment, review, or requested change, post a new marked disposition only if the PR head SHA changed or no marked gator disposition exists for the current head SHA. If a marked gator comment or PR review already exists for the current head SHA, do not post another public disposition; record the state in the supervised result sentinel and wait for a new commit, maintainer override, merge, or closure. The sole exception is a state-specific TTL nudge that is due under the watch rules.
 
@@ -113,7 +113,8 @@ Incorporate third-party feedback only when the PR author or a maintainer explici
 
 When you incorporate trusted author or maintainer feedback, acknowledge the person plainly and specifically. Name the actor, briefly paraphrase their point, and explain what you checked or how it changed the disposition. Keep the tone direct, helpful, and conversational rather than bureaucratic. Good examples: "Thanks @alice, I checked the clippy concern you raised and adjusted the remaining request accordingly" or "@bob's note about the failing E2E run is now resolved by the latest run." Do not thank, mention, or summarize ignored third-party commentary unless a trusted actor explicitly acknowledged it.
 
-The one-disposition-per-head rule applies to the active GitHub identity. If that identity already posted a marked disposition for the current head, post a same-head response only when a maintainer explicitly requests it.
+The one-review-disposition-per-head rule applies to the active GitHub identity.
+Material status updates do not require a maintainer override.
 
 When a trusted human response claims that requested changes were made, re-check the latest head and publicly disposition the response in a new marked comment only when no marked gator comment/review exists for that head SHA:
 
@@ -190,6 +191,16 @@ Treat the ledger as required reviewer input, not optional background:
   review omits it.
 - Preserve a verified maintainer's reply as the rationale. An explicit rejection such as "invalid", "intentional", "fine as implemented", or "won't fix" is a waiver, not an unanswered request.
 - An unresolved thread with an explicit verified-maintainer waiver is also waived. A non-maintainer author's disagreement remains context for review but does not override a maintainer-required change.
+- Check `actor_permissions[reply.author]` in the ledger before treating a reply
+  as author-only disagreement. `write`, `maintain`, and `admin` verify
+  maintainer authority even when the commenter is the PR author. Missing or
+  null permission is unknown, not verified; use the authority checks above.
+  `author_association` alone does not verify waiver authority.
+- Interpret the reply in context: accepting the finding's behavior as
+  intentional is a waiver; saying a fix is intentional, quoting someone else,
+  or disputing a different case is not. Record the accepting reply's URL and
+  verified authority as the waiver rationale. Do not require the maintainer to
+  say "waive", close the thread, or obtain another maintainer's agreement.
 - Preserve each `GATOR-<origin-sha-prefix>-<ordinal>` finding ID across later
   reviews. Use the ledger's `gator-inline-<comment-id>` fallback for legacy
   inline findings that predate explicit IDs.
@@ -207,10 +218,10 @@ Treat the ledger as required reviewer input, not optional background:
 After checking the new diff and trusted replies, partition every open ledger
 finding into still-open, fixed by the current head, or explicitly waived by a
 verified maintainer. Treat a finding as fixed only when its `fix_checks`
-verdict is `fixed`; `not_fixed`, `regressed`, and `unclear` keep it open, and a
-`regressed` fix is also a new finding. Before posting the current-head
-disposition or advancing out of review, resolve each fixed or waived inline
-Gator thread by stable finding ID:
+verdict is `fixed`; absent a verified waiver, `not_fixed`, `regressed`, and
+`unclear` keep it open, and a `regressed` fix is also a new finding. Before
+posting the current-head disposition or advancing out of review, resolve each
+fixed or waived inline Gator thread by stable finding ID:
 
 ```bash
 resolve-gator-review-threads \
@@ -725,6 +736,16 @@ Keep reviews proportional, scope-bound, and convergent:
 
 ### Convergence and scope-growth checkpoint
 
+Reconcile verified-maintainer replies before evaluating this checkpoint,
+including replies on an already-reviewed head. A waiver is a maintainer's
+decision to accept the behavior, not proof that the code was fixed; it takes
+precedence over a technical `not_fixed` verdict for the accepted case. Resolve
+the Gator thread and remove the waived obligation from convergence blockers
+without another reviewer run or duplicate review disposition. Publish the
+changed outstanding actions as a status update. Do not request
+another decision for a narrower example of the same accepted behavior unless
+a later diff materially invalidates the waiver rationale; identify that change.
+
 After three finding-bearing rounds, the autonomous Warning budget is
 exhausted. Set `review_scope.mode` to `critical_only` and stop posting new
 Warnings. Still review the latest author-only delta for newly introduced
@@ -814,10 +835,74 @@ transport state instead.
 If the active identity already posted a marked code-review disposition for the current head:
 
 - Do not run the reviewer sub-agent again for that SHA.
-- Do not post another marked issue comment, `PR Review Status`, `Re-check After ... Update`, CI update, duplicate findings summary, or PR review for that SHA.
-- Reuse the latest gator disposition for that SHA internally to decide whether the PR is still waiting on author action, ready for pipeline watch, or blocked.
-- For any same-SHA status update, including CI completion, failed checks, human replies, label changes, or maintainer/reviewer comments, do not post a public status comment. Record the next state only in the supervised result sentinel.
+- Do not post another code-review disposition, duplicate findings summary,
+  `PR Review Status`, `Re-check After ... Update`, or PR review for that SHA.
+  Use the separate status-update format for changed outstanding actions.
+- Reconcile new trusted replies and waivers against the latest gator disposition
+  for that SHA before deciding internally whether author action or a maintainer
+  decision is still needed. Do not keep a stale convergence blocker merely
+  because that head already has a review.
+- Post a material status update when the outstanding actions or next state
+  change, including after human replies, waivers, fixes, or CI changes that
+  change what Gator is waiting on. Otherwise record the unchanged state only
+  in the supervised result sentinel.
 - Do post a state-specific TTL nudge when it is due under the watch rules, even on the same SHA. Use only the nudge templates below, name the responsible actor and outstanding action, and respect the 48-business-hour limit for the same state and actor. A nudge neither authorizes another reviewer run nor consumes, replaces, or alters the existing disposition.
+
+### Material status updates
+
+Keep the latest public status aligned with the current outstanding actions.
+After reconciliation, compare with the latest status update for this head,
+or the baseline review when no update exists. Post a new issue comment when
+the next state or outstanding action set changes: blockers added or removed,
+waivers accepted, required human actions changed, or review/CI gates cleared.
+Do not edit away the history or wait for a new commit. On restart, correct a
+stale public status even if the prior sandbox already reconciled it internally.
+
+Use this format, with a single-line JSON snapshot for duplicate detection:
+
+```markdown
+> **gator-agent**
+
+## Gator Status Update
+
+Thanks @maintainer. Your acceptance resolves `GATOR-12345678-01`.
+
+Remaining items:
+- @maintainer: accept the upgrade compatibility gap or authorize another Warning round.
+
+Action required: Decide whether to accept the upgrade behavior or authorize review.
+
+<!-- gator-status: {"state":"gator:blocked","waiting_on":[{"id":"upgrade-compatibility","action":"accept-or-authorize-review"}]} -->
+
+<details>
+<summary>Gator metadata</summary>
+
+- Head SHA: `<current-head-sha>`
+- Gator payload: `<payload-version>`
+- Next state: `gator:blocked`
+- Blocked reason: `review_convergence_decision_required`
+- Maintainer decision required: yes
+
+</details>
+```
+
+The snapshot contains only `state` and `waiting_on`. Each outstanding action
+has a stable `id` (the original finding ID when applicable, otherwise a short
+process key) and an `action` token such as `fix-or-waive` or `approve-workflow`.
+Keep IDs and action tokens unchanged when the requested work is unchanged.
+Do not include timestamps, cycle numbers, payload versions, or prose in the
+snapshot. Array order is irrelevant. Use an empty array when nothing remains.
+The visible remaining items must describe the complete current action set;
+acknowledge what cleared without restating old findings as new findings.
+
+Post through `gh api --method POST repos/<owner>/<repo>/issues/<pr>/comments`.
+The wrapper compares the normalized snapshot with the latest same-head status
+from the active identity, not every historical snapshot: A → B → A is valid.
+It rejects unchanged snapshots, stale head/payload metadata, malformed
+snapshots, and attempts to submit a status update as a PR review. Exit 20 for
+an unchanged snapshot means stay silent and continue watching, not a blocker.
+Never rerun the reviewer, reset budgets, or invent new findings just to produce
+a status update. Status updates are excluded from code-review rounds.
 
 The deferred-process exception above also permits the first review after a
 same-head process report. Recheck draft status, mergeability, DCO, and issue
@@ -998,11 +1083,11 @@ other dispositions without duplicating them. Resolve the Gator-owned inline
 threads for obligations whose `fix_checks` verdict is `fixed` or that a
 verified maintainer explicitly waived before posting the new-head disposition
 or advancing the label. If the
-author replied without pushing a new commit, do not re-review, repost findings,
-or post a same-SHA disposition; inspect the response internally and wait for a
-new commit or maintainer override. If CI changes state without a new commit, do
-not post a same-SHA CI update. A due TTL author nudge remains allowed when the
-unresolved feedback still requires an author action.
+author replied without pushing a new commit, do not re-review or repost
+findings. Reconcile the reply and publish a status update if the outstanding
+actions changed. Apply the same rule to CI: do not report every job transition,
+only changes to what Gator is waiting on. A due TTL author nudge remains allowed
+when unresolved feedback still requires an author action.
 
 If review feedback is waiting on the PR author for more than 48 business hours, post a single author nudge. Use the latest of these timestamps as the TTL start:
 

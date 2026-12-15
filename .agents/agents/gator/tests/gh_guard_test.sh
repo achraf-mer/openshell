@@ -88,6 +88,7 @@ run_case() {
     local expected_status="$4"
     local current_is_draft="${5:-false}"
     local lookup_failure="${6:-}"
+    local route="${7:-issues/1865/comments}"
 
     local tmp
     tmp="$(mktemp -d)"
@@ -98,7 +99,7 @@ run_case() {
     printf '{"body":%s}\n' "$(jq -Rn --arg body "$post_body" '$body')" > "$tmp/body.json"
 
     set +e
-    OPENSHELL_REAL_GH="$tmp/mock-gh" "$WRAPPER" api --method POST repos/ai-openshell/openshell/issues/1865/comments --input "$tmp/body.json" >/tmp/gh-wrapper-test.out 2>/tmp/gh-wrapper-test.err
+    OPENSHELL_REAL_GH="$tmp/mock-gh" "$WRAPPER" api --method POST "repos/ai-openshell/openshell/$route" --input "$tmp/body.json" >/tmp/gh-wrapper-test.out 2>/tmp/gh-wrapper-test.err
     local status=$?
     set -e
 
@@ -162,6 +163,49 @@ same_sha_body='> **gator-agent**
 
 Head SHA: `0e4d7af7722fbedce2307d571b0c937a1eb3250f`
 Gator payload: `5`'
+
+status_body() {
+    printf '> **gator-agent**\n\n## Gator Status Update\n\n%s\n\n<!-- gator-status: %s -->\n\n- Head SHA: `0e4d7af7722fbedce2307d571b0c937a1eb3250f`\n- Gator payload: `5`\n- Next state: `gator:blocked`\n' \
+        "${2:-Remaining action changed.}" "$1"
+}
+status_a="$(status_body '{"state":"gator:blocked","waiting_on":[{"id":"GATOR-11111111-01","action":"fix-or-waive"},{"id":"upgrade","action":"decide"}]}')"
+status_b="$(status_body '{"state":"gator:blocked","waiting_on":[{"id":"upgrade","action":"decide"}]}')"
+run_case "status acknowledges a contracted action set on the same head" "$same_sha_body" "$status_b" 0
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "first status after review submission" "" "$status_a" 0
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "unchanged status is silent" "$status_b" "$status_b" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "status prose does not create a transition" "$status_b" \
+    "$(status_body '{"waiting_on":[{"action":"decide","id":"upgrade"}],"state":"gator:blocked"}' 'Reworded explanation.')" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "action order does not create a transition" "$status_a" \
+    "$(status_body '{"state":"gator:blocked","waiting_on":[{"id":"upgrade","action":"decide"},{"id":"GATOR-11111111-01","action":"fix-or-waive"}]}')" 20
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "expanding the action set is public" "$status_b" "$status_a" 0
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" MOCK_EXTRA_EXISTING_BODY="$status_b" \
+    run_case "A to B to A is a real transition" "$status_a" "$status_a" 0
+run_case "status alone does not prove code review" "" "$status_a" 22
+run_case "status can update a pre-review process blocker" \
+    "${same_sha_body/## PR Review Status/## Blocked}" "$status_a" 0
+run_case "duplicate status snapshots rejected" "$same_sha_body" \
+    "$status_a
+<!-- gator-status: {\"state\":\"gator:blocked\",\"waiting_on\":[]} -->" 22
+run_case "public state must match the snapshot" "$same_sha_body" \
+    "${status_a/Next state: \`gator:blocked\`/Next state: \`gator:watch-pipeline\`}" 22
+run_case "malformed status rejected" "$same_sha_body" \
+    "$(status_body '{"state":"gator:blocked","waiting_on":"upgrade"}')" 22
+run_case "stale status head rejected" "$same_sha_body" "${status_a//0e4d7af7722fbedce2307d571b0c937a1eb3250f/1111111111111111111111111111111111111111}" 22
+run_case "stale status payload rejected" "$same_sha_body" "${status_a/Gator payload: \`5\`/Gator payload: \`4\`}" 22
+run_case "status lookup fails closed" "$same_sha_body" "$status_b" 21 false reviews
+MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
+    run_case "status mixed with another review rejected" "$same_sha_body" "$status_b
+## PR Review Status" 22
+run_case "status in a review request rejected" "$same_sha_body" "$status_b" 22 false "" pulls/1865/reviews
+run_review_case "status does not reserve a review slot" "$status_a" 0
+# A status never reserves the review slot, but an actual prior review still does.
+MOCK_EXTRA_EXISTING_BODY="$status_b" \
+    run_review_case "status does not allow a second code review" "$same_sha_body" 20
 
 OPENSHELL_AGENT_OPTION_GITHUB=app MOCK_EXISTING_REVIEW_BODY="$same_sha_body" \
     run_review_case "App can review a head already reviewed by the operator" "" 0
@@ -368,7 +412,7 @@ review_fixture() {
         --arg blocked "${APPROVAL_BLOCKED_REASON:-}" \
         --argjson author "${APPROVAL_REVIEW_AUTHOR:-363243726}" '
         [{
-            id: 1, user:{id:$author}, state:$state, commit_id:$head,
+            id: 1, user:{id:$author}, state:$state, commit_id:$head, submitted_at:"2026-12-10T00:00:00Z",
             body:"> **gator-agent**\n\n## PR Review Status\n\n\($findings)\n\n<details>\n<summary>Gator metadata</summary>\n\n- Head SHA: `\($head)`\n- Maintainer decision required: \($decision)\n- Next state: `\($next)`\n- Blocked reason: \($blocked)\n\n</details>"
         }]'
 }
@@ -408,7 +452,12 @@ case "$*" in
     'api repos/ai-openshell/openshell/pulls/77/reviews?per_page=100 --paginate')
         if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == review ]]; then review_fixture; else printf '[]\n'; fi ;;
     'api repos/ai-openshell/openshell/issues/77/comments?per_page=100 --paginate')
-        if [[ "${APPROVAL_REVIEW_SOURCE:-review}" == issue ]]; then review_fixture; else printf '[]\n'; fi ;;
+        if [[ -n "${APPROVAL_STATUS:-}" ]]; then
+            jq -n --arg next "$APPROVAL_STATUS" --arg head "${APPROVAL_STATUS_HEAD:-$head}" '
+                [{id:2,user:{id:363243726},created_at:"2026-12-11T00:00:00Z",
+                  body:"> **gator-agent**\n\n## Gator Status Update\n\n- Head SHA: `\($head)`\n- Next state: `\($next)`"}]'
+        elif [[ "${APPROVAL_REVIEW_SOURCE:-review}" == issue ]]; then review_fixture
+        else printf '[]\n'; fi ;;
     *) ;;
 esac
 MOCK
@@ -424,6 +473,19 @@ approve() {
         >/dev/null 2>"$approval_dir/err"
 }
 head77=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+# An updated public status may clear an existing code review, not create one.
+APPROVAL_NEXT_STATE=gator:blocked APPROVAL_STATUS=gator:watch-pipeline \
+    approve app maint-one "$head77"
+for condition in APPROVAL_REVIEW_SOURCE=none \
+    APPROVAL_STATUS=gator:blocked \
+    APPROVAL_STATUS_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+    APPROVAL_OPEN_THREAD=true; do
+    if (export APPROVAL_NEXT_STATE=gator:blocked APPROVAL_STATUS=gator:watch-pipeline "$condition"
+        approve app maint-one "$head77"); then
+        echo "FAIL: status update bypassed approval safeguard: $condition" >&2
+        exit 1
+    fi
+done
 approve app maint-one "$head77" || { cat "$approval_dir/err" >&2; exit 1; }
 [[ "$(grep -c -- '--method POST' "$approval_dir/log")" == 1 ]]
 if grep -Eq '^pr checks |/actions/|/check-runs' "$approval_dir/log"; then
