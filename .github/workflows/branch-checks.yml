@@ -416,6 +416,9 @@ jobs:
         if: contains(matrix.suite.checks, 'test')
         shell: nix develop .#crypto -c bash -euo pipefail {0}
         env:
+          # The crypto shell uses a different linker. Sharing target/ would
+          # invalidate the default shell's artifacts and force Test to rebuild them.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/crypto-target
           OPENSSL_NO_VENDOR: "1"
           OPENSSL_STATIC: "0"
         run: |
@@ -437,6 +440,9 @@ jobs:
         if: contains(matrix.suite.checks, 'test') && runner.os == 'Linux'
         shell: nix develop .#crypto -c bash -euo pipefail {0}
         env:
+          # The crypto shell uses a different linker. Sharing target/ would
+          # invalidate the default shell's artifacts and force Test to rebuild them.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/crypto-target
           OPENSSL_NO_VENDOR: "1"
           OPENSSL_STATIC: "0"
         run: |
