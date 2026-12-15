@@ -18,61 +18,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Round 3: repeat baseline and the combined proposal to measure variance.
-  baseline-1:
+  # Round 4: running cargo without DYLD_LIBRARY_PATH (flake.nix change).
+  # Main's steps and main's flake.nix.
+  baseline:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: a1
-      variant: A1 baseline
+      id: a
+      variant: A baseline
+      cargo-wrapper: true
       crypto-dir: false
       double-spawn: "1"
       profile: ""
 
-  baseline-2:
+  # Main's steps with this branch's flake.nix only.
+  cargo-only:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: a2
-      variant: A2 baseline
+      id: k
+      variant: K main steps + unwrapped cargo
       crypto-dir: false
       double-spawn: "1"
       profile: ""
 
-  # Proposal: crypto target dir, no double-spawn, aligned profiles,
-  # 10 test threads, and only the macOS-specific build-mode check.
-  proposal-1:
+  # All coverage-preserving fixes: unwrapped cargo, crypto target dir,
+  # no double-spawn, aligned profiles, 10 test threads, full build modes.
+  fixes-1:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: p1
-      variant: P1 proposal
+      id: f1
+      variant: F1 all fixes, full coverage
+      test-threads: "10"
+
+  fixes-2:
+    uses: ./.github/workflows/macos-speed-variant.yml
+    secrets: inherit
+    with:
+      id: f2
+      variant: F2 all fixes, full coverage
+      test-threads: "10"
+
+  # Fixes with default test threads, to see whether 10 still helps.
+  fixes-default-threads:
+    uses: ./.github/workflows/macos-speed-variant.yml
+    secrets: inherit
+    with:
+      id: f5
+      variant: F5 all fixes, default test threads
+
+  # Fixes + only the macOS-specific build-mode check.
+  proposal:
+    uses: ./.github/workflows/macos-speed-variant.yml
+    secrets: inherit
+    with:
+      id: p
+      variant: P all fixes - telemetry build modes
       test-threads: "10"
       build-modes: reduced
-
-  proposal-2:
-    uses: ./.github/workflows/macos-speed-variant.yml
-    secrets: inherit
-    with:
-      id: p2
-      variant: P2 proposal
-      test-threads: "10"
-      build-modes: reduced
-
-  proposal-15-threads:
-    uses: ./.github/workflows/macos-speed-variant.yml
-    secrets: inherit
-    with:
-      id: p15
-      variant: P15 proposal with 15 test threads
-      test-threads: "15"
-      build-modes: reduced
-
-  # Proposal with all fixes but full build modes, to isolate the build-mode cut.
-  proposal-full-build-modes:
-    uses: ./.github/workflows/macos-speed-variant.yml
-    secrets: inherit
-    with:
-      id: pf
-      variant: PF proposal with full build modes
-      test-threads: "10"

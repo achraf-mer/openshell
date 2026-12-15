@@ -16,6 +16,10 @@ on:
         description: Short artifact-safe identifier
         type: string
         required: true
+      cargo-wrapper:
+        description: Use main's flake.nix, whose macOS cargo exports DYLD_LIBRARY_PATH
+        type: boolean
+        default: false
       crypto-dir:
         description: Give the .#crypto steps their own target dir
         type: boolean
@@ -72,6 +76,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Use main's flake.nix
+        if: inputs.cargo-wrapper
+        run: |
+          git fetch --depth=1 origin main
+          git checkout FETCH_HEAD -- flake.nix
 
       - uses: ./.github/actions/setup-nix
         with:
