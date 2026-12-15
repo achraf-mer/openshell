@@ -324,7 +324,7 @@ jobs:
           ${{ fromJSON((github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
             && '[{
               "platform": {"runner":"macos-15-xlarge","system":"aarch64-darwin"},
-              "suite": {"label":"checks","checks":["build_modes","lint","test"]},
+              "suite": {"label":"checks","checks":["system_ca_roots","lint","test"]},
               "timeout_minutes": 90
             }]'
             || '[]') }}
@@ -354,10 +354,17 @@ jobs:
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-gateway
           cargo build --locked -p openshell-supervisor --bin openshell-supervisor --no-default-features --features defaults-without-telemetry
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-supervisor
-          cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
+
+      # The telemetry checks above test Cargo features, which both Linux rows
+      # cover. System CA roots use the platform trust store, so every platform
+      # checks them.
+      - name: Verify system CA roots build
+        if: contains(matrix.suite.checks, 'build_modes') || contains(matrix.suite.checks, 'system_ca_roots')
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
 
       - name: Verify system CA roots dependency boundary
-        if: contains(matrix.suite.checks, 'build_modes')
+        if: contains(matrix.suite.checks, 'build_modes') || contains(matrix.suite.checks, 'system_ca_roots')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-supervisor --prefix none --no-default-features --features system-ca-roots > /tmp/openshell-supervisor-dependencies.txt
@@ -368,7 +375,7 @@ jobs:
           fi
 
       - name: Verify standalone prover dependency boundary
-        if: contains(matrix.suite.checks, 'build_modes')
+        if: contains(matrix.suite.checks, 'build_modes') || contains(matrix.suite.checks, 'system_ca_roots')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-prover-cli --edges normal --prefix none > /tmp/openshell-prover-dependencies.txt
