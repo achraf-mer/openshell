@@ -829,7 +829,7 @@ The `gh` write wrapper independently re-reads the current head, issue comments,
 and reviews immediately before a marked POST. It fails closed when any lookup
 fails and requires review dispositions to carry the exact head SHA and current
 Gator payload version. Do not bypass guard exits 21 or 22. Return a transient
-`gator_write_guard_failed` result and investigate stale payload or GitHub
+`gator_write_guard_failed` result and investigate mismatched request metadata or GitHub
 transport state instead.
 
 If the active identity already posted a marked code-review disposition for the current head:

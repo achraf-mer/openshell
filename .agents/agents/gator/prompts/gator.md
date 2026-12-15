@@ -39,12 +39,9 @@ Important sandbox constraints:
   `resolve-gator-review-threads`. Prefer REST endpoints for all other write
   actions and use GraphQL-backed `gh` reads when useful.
 - Keep watching active PRs until they close, merge, or the operator stops the sandbox.
-- At the start of every watch cycle, read `payload_version` from
-  `.agents/agents/gator/agent.yaml` on the default branch of
-  ai-openshell/openshell, where Gator is defined, through the GitHub contents
-  API. If the published integer is greater than
-  `{{PAYLOAD_VERSION}}`, do not write to GitHub or run the reviewer. Finish with
-  `OPENSHELL_AGENT_RESULT {"status":"terminal_failure","reason":"stale_gator_payload","notes":"This sandbox is using an outdated Gator payload. Relaunch it before monitoring continues."}` so the operator relaunches the immutable watcher.
+- Use this sandbox's immutable payload for its lifetime. Do not compare its
+  version with the default branch or stop monitoring because a newer payload
+  was published. Payload upgrades require an operator restart.
 - Keep discovery scoped to the operator request. For requests such as "my open non-draft PRs", closed/merged cleanup may include only matching PRs with active `gator:*` labels; query each gator label separately and de-dupe results. Do not scan or mutate all gator-labeled PRs unless the operator explicitly requested repo-wide scope.
 - In `watch` runtime mode, do not run passive sleep or polling loops inside Codex. Perform one bounded reconciliation cycle, then print one `OPENSHELL_AGENT_RESULT` line as the final line of output and stop. The in-sandbox supervisor will sleep and relaunch the harness for the next cycle.
 - Every result sentinel must include `notes` containing one or two concise, plain-language sentences that a human can read aloud. Summarize the current diagnosis, name any notable issue or unanswered question, and state the next useful action or owner. Do not repeat mechanical metadata, dump raw logs, or include secrets; mention a SHA only when it is essential to the diagnosis.

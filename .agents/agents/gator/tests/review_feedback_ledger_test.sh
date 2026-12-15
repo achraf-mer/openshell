@@ -554,7 +554,7 @@ rg -q 'COPY bin/review-team /usr/local/bin/review-team' \
   "$GATOR_DIR/Dockerfile"
 ruby -ryaml -e '
   manifest = YAML.load_file(ARGV.fetch(0))
-  abort unless manifest.fetch("payload_version") == 32
+  abort unless manifest.fetch("payload_version") == 33
   resource = manifest.fetch("resources").find {
     |entry| entry.fetch("id") == "gator-review-findings-schema"
   }
@@ -564,6 +564,20 @@ ruby -ryaml -e '
 rg -Fq 'manifest.fetch("resources", [])' "$ROOT_DIR/scripts/agents/run.sh"
 rg -Fq 'Gator payload version: {{PAYLOAD_VERSION}}' \
     "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'Do not compare its' "$GATOR_DIR/prompts/gator.md"
+rg -Fq 'Payload upgrades require an operator restart.' "$GATOR_DIR/prompts/gator.md"
+if rg -q 'stale_gator_payload|If the published integer is greater' \
+    "$GATOR_DIR/prompts/gator.md"; then
+    echo "FAIL: Gator must not self-exit when a newer payload is published" >&2
+    exit 1
+fi
+for profile in github-gator github-app-gator; do
+    if rg -Fq '/repos/ai-openshell/openshell/contents/.agents/agents/gator/agent.yaml' \
+        "$GATOR_DIR/providers/$profile.yaml"; then
+        echo "FAIL: obsolete cross-repository payload lookup rule" >&2
+        exit 1
+    fi
+done
 rg -Fq 'review-feedback-ledger "${REPO%/*}" "${REPO#*/}" <pr-number>' \
     "$GATOR_DIR/skills/gator-gate/SKILL.md"
 rg -q 'Keep the same GitHub identity for the life of a watcher' \
