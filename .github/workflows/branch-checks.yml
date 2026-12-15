@@ -309,7 +309,7 @@ jobs:
       matrix:
         suite:
           - label: build modes
-            checks: [build_modes]
+            checks: [build_modes, platform_build]
           - label: lint
             checks: [lint]
           - label: test
@@ -324,19 +324,13 @@ jobs:
           ${{ fromJSON((github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
             && '[{
               "platform": {"runner":"macos-15-xlarge","system":"aarch64-darwin"},
-              "suite": {"label":"checks","checks":["system_ca_roots","lint","test"]},
+              "suite": {"label":"checks","checks":["platform_build","lint","test"]},
               "timeout_minutes": 90,
               "test_threads": "10"
             }]'
             || '[]') }}
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes || 45 }}
-    env:
-      # Give the test and example workspaces that share target/ the root
-      # workspace's dev profile, so they reuse its dependency builds. Keep in
-      # step with rust-cache.yml and [profile.dev] in Cargo.toml.
-      CARGO_PROFILE_DEV_DEBUG: "1"
-      CARGO_PROFILE_DEV_PACKAGE_SHA2_OPT_LEVEL: "3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -363,15 +357,14 @@ jobs:
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-supervisor
 
       # The telemetry checks above test Cargo features, which both Linux rows
-      # cover. System CA roots use the platform trust store, so every platform
-      # checks them.
+      # cover. The steps below depend on the platform, so macOS runs them too.
       - name: Verify system CA roots build
-        if: contains(matrix.suite.checks, 'build_modes') || contains(matrix.suite.checks, 'system_ca_roots')
+        if: contains(matrix.suite.checks, 'platform_build')
         shell: nix develop -c bash -euo pipefail {0}
         run: cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
 
       - name: Verify system CA roots dependency boundary
-        if: contains(matrix.suite.checks, 'build_modes') || contains(matrix.suite.checks, 'system_ca_roots')
+        if: contains(matrix.suite.checks, 'platform_build')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-supervisor --prefix none --no-default-features --features system-ca-roots > /tmp/openshell-supervisor-dependencies.txt
@@ -382,7 +375,7 @@ jobs:
           fi
 
       - name: Verify standalone prover dependency boundary
-        if: contains(matrix.suite.checks, 'build_modes') || contains(matrix.suite.checks, 'system_ca_roots')
+        if: contains(matrix.suite.checks, 'platform_build')
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo tree --locked -p openshell-prover-cli --edges normal --prefix none > /tmp/openshell-prover-dependencies.txt

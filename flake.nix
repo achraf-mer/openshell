@@ -74,22 +74,13 @@
           zstd
           buf
         ];
-        # rust-overlay's macOS cargo is a wrapper that exports DYLD_LIBRARY_PATH
-        # for Nix's libcurl. Every process Cargo starts inherits it, and any
-        # DYLD_* variable makes dyld skip its prebuilt launch closures. That adds
-        # ~25 ms to every rustc, build script, and test process, more than
-        # doubling the CPU time of the workspace tests. The real binary links
-        # the system libcurl, as rustup's cargo does, so the shells run it directly.
+        # rust-overlay's macOS cargo wrapper exports DYLD_LIBRARY_PATH, which
+        # makes dyld skip launch closures for every process Cargo starts
+        # (~25 ms each, more than doubling the workspace tests' CPU time). The
+        # unwrapped binary links the system libcurl, as rustup's cargo does.
+        # Listed before rustToolchain so it wins on PATH.
         devShellRust =
-          pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin (
-            pkgs.runCommand "cargo-without-dyld-library-path" { } ''
-              real=$(grep -oE '/nix/store/[^" ]+/bin/cargo' ${rustToolchain}/bin/cargo | tail -n 1)
-              test -x "$real"
-              mkdir -p "$out/bin"
-              printf '#!/bin/sh\nexec %s "$@"\n' "$real" > "$out/bin/cargo"
-              chmod +x "$out/bin/cargo"
-            ''
-          )
+          pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin rustToolchain.availableComponents.cargo
           ++ [ rustToolchain ];
         commonDevShell = {
           packages = devShellRust ++ commonDevShellPackages;

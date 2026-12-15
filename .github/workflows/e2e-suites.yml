@@ -153,9 +153,9 @@ jobs:
           echo "key=${key}" >> "$GITHUB_OUTPUT"
 
       # Release Dev saves these layers from main, where every branch can
-      # restore them. Other refs only restore: a save from a pull request is
-      # visible to that pull request alone, and those 1.4 GB duplicates evict
-      # the Rust caches from the repository's 10 GB quota.
+      # restore them. Other refs only restore: a save from any other ref is
+      # visible to that ref alone, and those 1.4 GB duplicates evict the Rust
+      # caches from the repository's 10 GB quota.
       - name: Restore tmachine disks
         id: tmachine-disks
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -236,7 +236,7 @@ jobs:
 
       - name: Save tmachine disks
         if: >-
-          success() && github.event_name != 'pull_request'
+          success() && github.ref == 'refs/heads/main'
           && steps.tmachine-disks.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
