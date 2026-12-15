@@ -18,67 +18,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Main's steps today, no GitHub cache.
-  baseline:
+  # Round 3: repeat baseline and the combined proposal to measure variance.
+  baseline-1:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: a
-      variant: A baseline
+      id: a1
+      variant: A1 baseline
       crypto-dir: false
       double-spawn: "1"
       profile: ""
 
-  # Crypto target dir + no double-spawn + aligned profiles.
-  fixes:
+  baseline-2:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: c
-      variant: C fixes
+      id: a2
+      variant: A2 baseline
+      crypto-dir: false
+      double-spawn: "1"
+      profile: ""
 
-  # Fixes + Lint concurrently with the main test build.
-  concurrent-lint:
+  # Proposal: crypto target dir, no double-spawn, aligned profiles,
+  # 10 test threads, and only the macOS-specific build-mode check.
+  proposal-1:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: g
-      variant: G fixes + concurrent lint
-
-  # Fixes + twice as many test threads as vCPUs.
-  test-threads:
-    uses: ./.github/workflows/macos-speed-variant.yml
-    secrets: inherit
-    with:
-      id: h
-      variant: H fixes + 10 test threads
+      id: p1
+      variant: P1 proposal
       test-threads: "10"
+      build-modes: reduced
 
-  # Fixes without the build-mode checks that Linux rows already run.
-  no-build-modes:
+  proposal-2:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: i
-      variant: I fixes - build modes
-      build-modes: false
+      id: p2
+      variant: P2 proposal
+      test-threads: "10"
+      build-modes: reduced
 
-  # Fixes + sccache (GHA backend): a populating run, then a reusing run.
-  sccache-populate:
+  proposal-15-threads:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: j1
-      variant: J1 fixes + sccache populate
-      sccache: gha
-      sccache-version: macos-speed-${{ github.run_id }}-${{ github.run_attempt }}
+      id: p15
+      variant: P15 proposal with 15 test threads
+      test-threads: "15"
+      build-modes: reduced
 
-  sccache-reuse:
-    needs: sccache-populate
+  # Proposal with all fixes but full build modes, to isolate the build-mode cut.
+  proposal-full-build-modes:
     uses: ./.github/workflows/macos-speed-variant.yml
     secrets: inherit
     with:
-      id: j2
-      variant: J2 fixes + sccache reuse
-      sccache: gha
-      sccache-version: macos-speed-${{ github.run_id }}-${{ github.run_attempt }}
+      id: pf
+      variant: PF proposal with full build modes
+      test-threads: "10"

@@ -28,8 +28,9 @@ on:
         type: string
         default: aligned
       build-modes:
-        type: boolean
-        default: true
+        description: "full | reduced (system-ca-roots check only) | none"
+        type: string
+        default: full
       concurrent-lint:
         description: Run Lint concurrently with the main test build (separate target dir)
         type: boolean
@@ -123,7 +124,7 @@ jobs:
           printf '\n[profile.ci.junit]\npath = "junit.xml"\n' >> .config/nextest.toml
 
       - name: Verify build modes
-        if: inputs.build-modes
+        if: inputs.build-modes == 'full'
         shell: nix develop -c bash -euo pipefail {0}
         run: |
           cargo build --locked -p openshell-gateway --bin openshell-gateway
@@ -133,6 +134,11 @@ jobs:
           cargo build --locked -p openshell-supervisor --bin openshell-supervisor --no-default-features --features defaults-without-telemetry
           tasks/scripts/verify-telemetry-compiled-out.sh absent target/debug/openshell-supervisor
           cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
+
+      - name: Verify system CA roots build
+        if: inputs.build-modes == 'reduced'
+        shell: nix develop -c bash -euo pipefail {0}
+        run: cargo check --locked -p openshell-supervisor --all-targets --no-default-features --features system-ca-roots
 
       - name: Verify dependency boundaries
         shell: nix develop -c bash -euo pipefail {0}
