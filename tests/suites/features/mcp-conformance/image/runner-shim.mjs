@@ -36,6 +36,7 @@ const response = await fetch(bridgeUrl, {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ server_url: serverUrl, env }),
+  // Longer than the runner's own timeout, which ends this process first.
   signal: AbortSignal.timeout(10 * 60 * 1000),
 });
 const raw = await response.text();
@@ -48,4 +49,5 @@ if (typeof result.exit_code !== 'number') {
 }
 process.stdout.write(result.stdout ?? '');
 process.stderr.write(result.stderr ?? '');
-process.exit(result.exit_code);
+// Let stdout and stderr drain before exiting.
+process.exitCode = result.exit_code;

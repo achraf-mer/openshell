@@ -87,7 +87,7 @@ suites:
   features/gpu:                       { family: features, package: gpu, test_timeout: 1200 }
   features/host-gateway:              { family: features, package: host-gateway }
   features/keycloak-provider-refresh: { family: features, package: keycloak-provider-refresh }
-  features/mcp-conformance:           { family: features, package: mcp-conformance }
+  features/mcp-conformance:           { family: features, package: mcp-conformance, test_timeout: 600 }
   features/middleware-http-hooks:     { family: features, package: middleware-http-hooks }
   features/oci-image:                 { family: features, package: oci-image }
   features/ocsf:                      { family: features, package: ocsf }

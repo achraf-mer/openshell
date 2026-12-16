@@ -45,8 +45,13 @@ const IMAGE_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_IMAGE";
 const RUNNER_ENV: &str = "OPENSHELL_TEST_MCP_CONFORMANCE_RUNNER";
 /// The MCP revision the scenarios run under.
 const SPEC_VERSION: &str = "2025-11-25";
-/// How long the runner waits for one client run.
+/// How long the reference client may run in the sandbox.
 const CLIENT_TIMEOUT: Duration = Duration::from_mins(2);
+/// How long the runner waits for one client run: the bridge's policy reload
+/// (`policy::set` waits up to two minutes) and the client, plus a minute of
+/// slack. The row's `test_timeout` in `ci-matrix.yaml` must exceed sandbox
+/// readiness, this and teardown.
+const RUNNER_TIMEOUT: Duration = Duration::from_mins(5);
 /// The scenario variables the runner sets for its client command. The
 /// bridge rejects any others, so the runner can't set the client's
 /// environment.
@@ -152,7 +157,7 @@ fn runner_command(runner: &Path, home: &Path, scenario: &str, bridge_port: u16) 
         .args(["client", "--command", &shim, "--scenario", scenario])
         .args(["--spec-version", SPEC_VERSION, "--expected-failures"])
         .arg(runner.join("openshell/expected-failures.yml"))
-        .args(["--timeout", &CLIENT_TIMEOUT.as_millis().to_string()])
+        .args(["--timeout", &RUNNER_TIMEOUT.as_millis().to_string()])
         .current_dir(home)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
