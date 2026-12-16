@@ -8,7 +8,7 @@ cd "$root"
 : "${OPENSHELL_GATEWAY_ENDPOINT:?Set the forwarded gateway endpoint}"
 : "${OPENSHELL_TEST_DISPOSABLE_GATEWAY:?Opt into a disposable test gateway}"
 export OPENSHELL_BIN=${OPENSHELL_BIN:-$root/target/debug/openshell}
-export OPENSHELL_TEST_KUBE_NAMESPACE=openshell-sidecar-lab
+export OPENSHELL_TEST_KUBE_NAMESPACE=${OPENSHELL_TEST_KUBE_NAMESPACE:-openshell}
 export OPENSHELL_TEST_KUBE_RELEASE=openshell
 export OPENSHELL_TEST_PYTHON_IMAGE=python:3.12-alpine
 export OPENSHELL_TEST_ISTIO_OUTPUT=${OPENSHELL_TEST_ISTIO_OUTPUT:-$root/results/istio/sidecar}

@@ -2,13 +2,13 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: openshell-sidecar-lab
+  name: openshell
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: istiod-bootstrap
-  namespace: openshell-sidecar-lab
+  namespace: openshell
 spec:
   podSelector:
     matchLabels:
@@ -31,7 +31,7 @@ apiVersion: security.istio.io/v1
 kind: PeerAuthentication
 metadata:
   name: workload-strict
-  namespace: openshell-sidecar-lab
+  namespace: openshell
 spec:
   selector:
     matchLabels:
@@ -43,7 +43,7 @@ apiVersion: security.istio.io/v1
 kind: PeerAuthentication
 metadata:
   name: supervisor-strict
-  namespace: openshell-sidecar-lab
+  namespace: openshell
 spec:
   selector:
     matchLabels:

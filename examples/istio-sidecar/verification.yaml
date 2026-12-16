@@ -3,7 +3,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: outside
-  namespace: openshell-sidecar-lab
+  namespace: openshell
   labels:
     app: outside
     sidecar.istio.io/inject: 'true'
@@ -34,7 +34,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: upstream
-  namespace: openshell-sidecar-lab
+  namespace: openshell
   labels:
     app: istio-upstream
     sidecar.istio.io/inject: 'true'
@@ -69,7 +69,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: upstream
-  namespace: openshell-sidecar-lab
+  namespace: openshell
 spec:
   selector:
     app: istio-upstream
@@ -82,7 +82,7 @@ apiVersion: security.istio.io/v1
 kind: PeerAuthentication
 metadata:
   name: upstream-strict
-  namespace: openshell-sidecar-lab
+  namespace: openshell
 spec:
   selector:
     matchLabels:

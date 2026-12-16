@@ -1,7 +1,7 @@
 ---
 # SPDX-License-Identifier: Apache-2.0
 title: "Service Meshes"
-description: "Configure Istio CNI sidecars while preserving OpenShell supervisor mediation, and compare ambient-mode requirements."
+description: "Run OpenShell with a service mesh while preserving supervisor-enforced workload networking."
 position: 8
 ---
 
@@ -76,7 +76,7 @@ Use a disposable cluster or isolated installation for the example and its verifi
   The [example README](https://github.com/ai-openshell/openshell/tree/main/examples/istio-sidecar)
   includes source-build commands.
 
-The copyable commands use namespace `openshell-sidecar-lab`, release `openshell`,
+The copyable commands use namespace `openshell`, release `openshell`,
 Istiod in `istio-system`, the standard trust domain, and the default sandbox
 ServiceAccount. Adapt the manifests and selectors before using another topology.
 Keep this namespace out of ambient mode. Do not enable namespace-wide sidecar
@@ -153,7 +153,7 @@ ISTIOD_IP=$(kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n istio-system \
 kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" apply \
   -f examples/istio-sidecar/deployment.yaml
 helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" upgrade --install openshell \
-  deploy/helm/openshell -n openshell-sidecar-lab \
+  deploy/helm/openshell -n openshell \
   -f examples/istio-sidecar/values.yaml \
   --set-string "global.image.tag=$OPENSHELL_IMAGE_TAG" \
   --set-string 'gatewayConfig.openshell\.drivers\.kubernetes.trusted_sidecar.host_aliases.istiod\.istio-system\.svc='"$ISTIOD_IP" \
@@ -178,16 +178,16 @@ client. They are disposable test resources, not OpenShell runtime dependencies:
 ```shell
 kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" apply \
   -f examples/istio-sidecar/verification.yaml
-kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell-sidecar-lab \
+kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
   wait --for=condition=Ready pod/upstream pod/outside --timeout=120s
-kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell-sidecar-lab \
+kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
   port-forward service/openshell 28091:8080
 ```
 
 In another terminal, configure the CLI's `sidecar-lab` gateway profile and its
 client TLS bundle using the base setup's
 [client bundle instructions](/kubernetes/setup#install-the-tls-client-bundle).
-Use namespace `openshell-sidecar-lab` for certificate extraction and endpoint
+Use namespace `openshell` for certificate extraction and endpoint
 `https://localhost:28091`. Keep private client material outside the checkout.
 Complete the gateway's configured user authentication as well.
 
