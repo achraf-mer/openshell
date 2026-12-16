@@ -237,9 +237,9 @@ pub fn boundary_service(
         spec: Some(ServiceSpec {
             selector: Some(pair_labels(sandbox_id, boundary_service_role(mode))),
             ports: Some(vec![ServicePort {
-                // The runtime-initiated path speaks server-first TLS. An
-                // explicit TCP name prevents service-mesh protocol sniffing
-                // from waiting for a client-first application payload.
+                // The runtime dials TCP but acts as the TLS server, waiting for
+                // the supervisor's ClientHello. Declare opaque TCP so Istio
+                // does not wait for protocol bytes from the TCP initiator.
                 name: Some("tcp-boundary".to_string()),
                 protocol: Some("TCP".to_string()),
                 port: i32::from(boundary_port),
