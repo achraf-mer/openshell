@@ -170,6 +170,7 @@ impl KubernetesComputeDriver {
         let mut data = sandbox_to_k8s_spec(
             spec,
             &SandboxPodParams {
+                trusted_sidecar: None,
                 default_image: &self.config.default_image,
                 image_pull_policy: self.config.image_pull_policy,
                 image_pull_secrets: &self.generation_image_pull_secret_names(names),
@@ -962,6 +963,7 @@ fn validate_pod(
         record.uid,
         record.gid,
         &record.names().sandbox_secret,
+        None,
     )
 }
 

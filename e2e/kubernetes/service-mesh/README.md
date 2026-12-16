@@ -3,9 +3,15 @@
 # Istio sidecar experiment
 
 This opt-in fixture exercises one real OpenShell sandbox with Istio CNI sidecars
-on the workload and dedicated supervisor. The ordinary build rejects projected
-ServiceAccount tokens in workload Pods. The fixture builds a namespace-scoped
-admission prototype; it is not a supported trusted-sidecar configuration.
+on the workload and dedicated supervisor. It uses the standard gateway image's
+experimental `trusted_sidecar` administrator configuration. No OpenShell build
+patch or Istio patch is required. Without that configuration, OpenShell continues
+to reject projected ServiceAccount tokens in workload Pods.
+
+The admission contract is mesh-independent: it identifies one approved container,
+its image and numeric identity, a private audience-bound token, and permitted
+volumes. Mesh-specific injection metadata and bootstrap aliases are configuration.
+Istio is the tested example; this does not establish compatibility with other meshes.
 
 ## Prerequisites
 
@@ -17,30 +23,29 @@ The gateway is outside the mesh in this fixture. The image build targets ARM64.
 The namespace must not be enrolled in ambient mode. The fixture explicitly
 injects sidecars into its workload, supervisor, receiver, and external client.
 
-## Build the prototype
+## Build images from this checkout
 
 Run commands from the checkout root:
 
 ```shell
-bash e2e/kubernetes/service-mesh/lab/build-gateway.sh
+CONTAINER_ENGINE=docker IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
+  mise run build:docker:gateway
 CONTAINER_ENGINE=docker IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
   mise run build:docker:supervisor
 CONTAINER_ENGINE=docker IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
   mise run build:docker:sandbox
 ```
 
-The build helper applies `lab/driver.patch`, links `lab/admission.rs`, and restores
-the ordinary driver source on exit. Its exception requires the gateway namespace
-and target Pod namespace to be `openshell-sidecar-lab`, an explicit Istiod-IP
-environment setting, the expected proxy image/security context, an `istio-ca`
-audience token, and proxy-only private mounts. Other token mounts, additional
-token projections, shared process namespaces, and ephemeral containers are rejected.
+`lab/values.yaml` configures
+an exact proxy image, distinct UID/GID, token audience/path/lifetime, allowed
+mounts, and public metadata/CA volumes. Other sidecar volumes remain private.
+Extra token projections, private mounts in other containers, shared process
+namespaces, and ephemeral containers fail workload admission.
 
-The prototype supplies sidecar injection labels, disables proxy DNS capture,
-and maps `istiod.istio-system.svc` through a hostname alias. The alias must track
-the Istiod Service IP. Its hardcoded namespace, image, and bootstrap assumptions
-need a reviewed administrator configuration before this can become a supported
-opt-in feature.
+The example disables Istio proxy DNS capture and maps `istiod.istio-system.svc`
+through a hostname alias. Update the alias if the Istiod Service IP changes, and
+update the exact image contract when upgrading Istio. Keep the workload UID/GID
+distinct from the proxy identity. Prefer an image digest in deployed contracts.
 
 Push these images to a registry readable by the cluster, or import them into
 k3d. Override the three Helm image references when using a private registry.
@@ -59,7 +64,7 @@ kubectl --kubeconfig="$SIDECAR_KUBECONFIG" apply \
 helm --kubeconfig="$SIDECAR_KUBECONFIG" upgrade --install openshell \
   deploy/helm/openshell -n openshell-sidecar-lab \
   -f e2e/kubernetes/service-mesh/lab/values.yaml \
-  --set-string "server.extraEnv[0].value=$ISTIOD_IP" --wait
+  --set-string 'gatewayConfig.openshell\.drivers\.kubernetes.trusted_sidecar.host_aliases.istiod\.istio-system\.svc='"$ISTIOD_IP" --wait
 ```
 
 Layer private-registry image values after `lab/values.yaml` when needed. The
@@ -90,6 +95,11 @@ OPENSHELL_TEST_ISTIO_OUTPUT="$PWD/results/istio/sidecar" \
 `target/debug/openshell`. The test requires the `sidecar-lab` Cargo feature and
 is not enabled in the ordinary Kubernetes CI matrix.
 
+The operator installs the mesh injector and CNI, supplies this administrator
+contract, and maintains the bootstrap NetworkPolicy. The contract neither installs
+a mesh nor grants automatic control-plane egress. Do not allow sandbox users to
+modify the contract, injection policies, or NetworkPolicies.
+
 ## Checks
 
 The test creates one sandbox and repeats its checks after stop/start replaces
@@ -103,7 +113,7 @@ success or failure; the fixture release and receiver/client Pods remain.
 Run focused admission and control-Service checks with:
 
 ```shell
-bash e2e/kubernetes/service-mesh/lab/build-gateway.sh test
+mise exec -- cargo test -p openshell-driver-kubernetes --lib
 ```
 
 The fixture does not qualify shared supervisors, multiple nodes, IPv6,

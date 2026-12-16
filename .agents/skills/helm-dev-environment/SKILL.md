@@ -801,6 +801,7 @@ owner selection belongs to the later discovery API.
 
 The opt-in fixture in
 [`e2e/kubernetes/service-mesh/README.md`](../../../e2e/kubernetes/service-mesh/README.md)
-builds a namespace-scoped admission prototype and runs one real sandbox with
-Istio CNI sidecars. Standard builds retain the projected-token safeguard. Use a
+uses the standard gateway with the administrator-owned `trusted_sidecar`
+contract and runs one real sandbox with Istio CNI sidecars. Omit the contract to
+retain the projected-token safeguard. No source patch is required. Use a
 separate namespace, private client profile, and evidence directory for the test.

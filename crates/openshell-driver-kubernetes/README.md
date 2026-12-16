@@ -795,3 +795,20 @@ openshell sandbox create \
   }' \
   -- claude
 ```
+
+## Trusted sidecar admission
+
+`KubernetesComputeConfig::trusted_sidecar` is an optional administrator-owned
+contract for one injected container. The driver applies its injection metadata
+and bootstrap host aliases to workload templates and dedicated supervisor Pods.
+Before releasing the workload scheduling gate, it checks the injected image,
+numeric identity, private projected token, and volume sharing against the contract.
+The default still rejects projected ServiceAccount tokens in workload Pods.
+
+The implementation in `src/sidecar_admission.rs` contains no mesh-specific names,
+images, token audiences, or namespace assumptions. Operators own mesh installation,
+injection policy, bootstrap NetworkPolicy, and version-specific configuration.
+The Istio CNI example and one-sandbox regression live in
+[`e2e/kubernetes/service-mesh/`](../../e2e/kubernetes/service-mesh/README.md).
+Shared supervisors, warm pools, user namespaces, and the optional app listener
+are rejected when the contract is configured until those paths are qualified.
