@@ -796,3 +796,13 @@ Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic
 owner selection belongs to the later discovery API.
+
+
+## Istio evaluation
+
+The [Istio CNI example](../../../examples/istio-sidecar/README.md) contains
+deployment policy, Helm values inheriting the chart image defaults, and separate
+verification Pods. It uses the standard gateway's administrator-owned
+`trusted_sidecar` option. The opt-in testkit suite requires a prepared disposable
+gateway; the normal CI installer does not provision Istio. Keep private CLI
+profiles and test output separate from other development gateways.
