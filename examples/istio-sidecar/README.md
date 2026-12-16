@@ -10,7 +10,7 @@ older gateway images reject the configuration. No source patch is required.
 | File | Purpose |
 | --- | --- |
 | `values.yaml` | Administrator-owned sidecar contract; inherits chart image registry and repositories |
-| `deployment.yaml` | Evaluation namespace, workload bootstrap egress to Istiod, and strict mesh mTLS |
+| `deployment.yaml` | Example namespace, workload bootstrap egress to Istiod, and strict mesh mTLS |
 | `verification.yaml` | Disposable HTTP receiver, Service, mTLS policy, and external test client |
 | `run-test.sh` | Supplies environment details to the opt-in testkit suite; does not install dependencies |
 
