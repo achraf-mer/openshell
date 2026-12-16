@@ -237,7 +237,10 @@ pub fn boundary_service(
         spec: Some(ServiceSpec {
             selector: Some(pair_labels(sandbox_id, boundary_service_role(mode))),
             ports: Some(vec![ServicePort {
-                name: Some("boundary".to_string()),
+                // The runtime-initiated path speaks server-first TLS. An
+                // explicit TCP name prevents service-mesh protocol sniffing
+                // from waiting for a client-first application payload.
+                name: Some("tcp-boundary".to_string()),
                 protocol: Some("TCP".to_string()),
                 port: i32::from(boundary_port),
                 target_port: Some(IntOrString::Int(i32::from(boundary_port))),
@@ -956,6 +959,10 @@ mod tests {
             Some(true)
         );
         let spec = runtime_initiated.spec.unwrap();
+        assert_eq!(
+            spec.ports.as_ref().unwrap()[0].name.as_deref(),
+            Some("tcp-boundary")
+        );
         assert_eq!(spec.selector.unwrap()[BOUNDARY_ROLE_LABEL], "supervisor");
         assert_eq!(spec.publish_not_ready_addresses, Some(true));
     }

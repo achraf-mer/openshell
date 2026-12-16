@@ -298,6 +298,12 @@ On Linux with a non-root gateway, the sandbox can create files in a read-write m
 
 The Kubernetes driver runs sandboxes as pods in a sandbox namespace. It requires the [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) controller. Install the gateway with the Helm chart; see [Kubernetes setup](/kubernetes/setup).
 
+Sandbox control Services use the port name `tcp-boundary` to declare opaque TCP
+to service meshes. The runtime-initiated connection uses server-first TLS;
+protocol sniffing that waits for the TCP dialer to send application bytes can
+stall the handshake. This transport declaration does not enable mesh sidecar
+admission, which requires a separate integration.
+
 <Warning>
 The cluster CNI must enforce `NetworkPolicy` in every sandbox namespace. Without it, sandbox pods can bypass OpenShell network policy.
 

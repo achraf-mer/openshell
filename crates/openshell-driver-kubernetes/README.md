@@ -144,6 +144,10 @@ supervisor Pod. New gateways create both Services, retaining the legacy
 Service's UID, ClusterIP, and selector across restarts so an older gateway can
 still replace the generation during a rolling upgrade.
 
+Control Services name their port `tcp-boundary`. This explicitly declares opaque
+TCP to service meshes: the runtime-initiated connection serves TLS from the TCP
+dialer, so client-first protocol detection can stall its handshake.
+
 For `runtime-initiated`:
 
 - The bootstrap Secret gives the runtime the Service ClusterIP and port. The

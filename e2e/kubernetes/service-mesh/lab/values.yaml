@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+# Dedicated disposable release; not an overlay for the ambient POC release.
+global:
+  image:
+    registry: docker.io
+gateway:
+  image:
+    registry: docker.io
+    repository: openshell/gateway
+    tag: istio-sidecar-lab
+    pullPolicy: IfNotPresent
+sandboxRuntime:
+  image:
+    registry: docker.io
+    repository: openshell/sandbox
+    tag: istio-sidecar-lab
+    pullPolicy: IfNotPresent
+supervisor:
+  image:
+    registry: docker.io
+    repository: openshell/supervisor
+    tag: istio-sidecar-lab
+    pullPolicy: IfNotPresent
+sandbox:
+  image:
+    repository: python
+    tag: 3.12-alpine
+    pullPolicy: if_not_present
+server:
+  disableTls: false
+  auth:
+    allowUnauthenticatedUsers: false
+  tls:
+    enableMtls: true
+  extraEnv:
+    - name: OPENSHELL_ISTIO_SIDECAR_LAB_ISTIOD_IP
+      value: "REPLACE_WITH_ISTIOD_SERVICE_IP"
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    image_pull_policy: if_not_present

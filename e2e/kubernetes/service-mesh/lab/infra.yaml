@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: openshell-sidecar-lab
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: istiod-bootstrap
+  namespace: openshell-sidecar-lab
+spec:
+  podSelector:
+    matchLabels:
+      openshell.ai/boundary-role: workload
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: istio-system
+          podSelector:
+            matchLabels:
+              app: istiod
+      ports:
+        - protocol: TCP
+          port: 15012
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: workload-strict
+  namespace: openshell-sidecar-lab
+spec:
+  selector:
+    matchLabels:
+      openshell.ai/boundary-role: workload
+  mtls:
+    mode: STRICT
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: outside
+  namespace: openshell-sidecar-lab
+  labels:
+    app: outside
+    sidecar.istio.io/inject: "true"
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: agent
+      image: python:3.12-alpine
+      command: [python3, -u, -m, http.server, "5500"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: supervisor-strict
+  namespace: openshell-sidecar-lab
+spec:
+  selector:
+    matchLabels:
+      openshell.ai/boundary-role: supervisor
+  mtls:
+    mode: STRICT
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: upstream
+  namespace: openshell-sidecar-lab
+  labels:
+    app: istio-upstream
+    sidecar.istio.io/inject: "true"
+  annotations:
+    sidecar.istio.io/inject: "true"
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: agent
+      image: python:3.12-alpine
+      command:
+        - python3
+        - -u
+        - -c
+        - |
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b'ISTIO_UPSTREAM_OK')
+              do_CONNECT = do_GET
+          HTTPServer(('0.0.0.0', 8080), Handler).serve_forever()
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: upstream
+  namespace: openshell-sidecar-lab
+spec:
+  selector:
+    app: istio-upstream
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: upstream-strict
+  namespace: openshell-sidecar-lab
+spec:
+  selector:
+    matchLabels:
+      app: istio-upstream
+  mtls:
+    mode: STRICT
