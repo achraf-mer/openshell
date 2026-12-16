@@ -12,28 +12,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # TEMPORARY DEBUG (PR 6446): why does the runner's Docker Hub login fail?
-    - name: Debug Docker Hub credentials
-      shell: bash
-      run: |
-        docker info 2>/dev/null | grep -i -E 'username|registry|mirror' || true
-        echo "DOCKER_CONFIG=${DOCKER_CONFIG:-<unset>} HOME=$HOME"
-        for f in "$HOME/.docker/config.json" /root/.docker/config.json /etc/docker/daemon.json; do
-          if sudo test -f "$f"; then echo "== $f"; sudo cat "$f" | sed -E 's/"(auth|identitytoken|password)": *"[^"]*"/"\1": "<redacted>"/g'; fi
-        done
-        if [ -f "$HOME/.docker/config.json" ]; then
-          jq -r '.auths // {} | to_entries[] | "\(.key) user=\(.value.auth // "" | @base64d | split(":")[0]) authlen=\(.value.auth // "" | length)"' "$HOME/.docker/config.json" || true
-          jq -r '.credsStore // "no credsStore", .credHelpers // "no credHelpers"' "$HOME/.docker/config.json" || true
-        fi
-        echo "== pull with the runner's login"
-        docker pull -q moby/buildkit:buildx-stable-1 && docker rmi -f moby/buildkit:buildx-stable-1 >/dev/null || echo "pull with login FAILED"
-        echo "== anonymous pull (empty DOCKER_CONFIG)"
-        anon=$(mktemp -d); echo '{}' > "$anon/config.json"
-        DOCKER_CONFIG="$anon" docker pull -q moby/buildkit:buildx-stable-1 && docker rmi -f moby/buildkit:buildx-stable-1 >/dev/null || echo "anonymous pull FAILED"
-        echo "== token endpoint with the runner's login"
-        cred=$(jq -r '.auths["https://index.docker.io/v1/"].auth // empty' "$HOME/.docker/config.json" 2>/dev/null | base64 -d 2>/dev/null)
-        [ -n "$cred" ] && curl -s -o /dev/null -w 'token status %{http_code}\n' -u "$cred" "https://auth.docker.io/token?service=registry.docker.io&scope=repository:moby/buildkit:pull" || echo "no index.docker.io login in config.json"
-
     - name: Set up Docker Buildx (local)
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       with:
