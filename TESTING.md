@@ -481,9 +481,14 @@ Logging compatibility runs in `drivers/kubernetes/logging` with the `k3s` and
 `destructive/kubernetes-logging` suite uses `k3s-shared-supervisor` to verify
 history and cursor retention across gateway and supervisor restarts, and mirror
 recovery after supervisor replacement. It uses `OPENSHELL_TEST_KILL_CONTAINER`
-to restart a container in place. Run the local Helm equivalents with
-`mise run e2e:kubernetes:logging-compatibility` and
-`mise run e2e:kubernetes:logging`.
+to restart a container in place. Against an existing disposable local Helm gateway,
+set `OPENSHELL_TEST_KUBECONFIG`, `OPENSHELL_TEST_KUBE_NAMESPACE`,
+`OPENSHELL_TEST_KUBE_RELEASE`, and `OPENSHELL_TEST_DISPOSABLE_GATEWAY=1`, then run
+`mise run e2e:kubernetes:logging-compatibility` or
+`mise run e2e:kubernetes:logging`. Recovery requires shared supervisors and a
+port-forward that reconnects after gateway replacement; the helper locates a
+container across the selected k3d/kind nodes, or uses an explicitly supplied
+`OPENSHELL_TEST_KILL_CONTAINER`. The commands do not provision a fixture.
 
 ### E2E Python image (`tests/workload/`)
 
