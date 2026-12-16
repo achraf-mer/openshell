@@ -25,7 +25,16 @@ Select a mode based on its deployment and policy-lifecycle requirements.
 | --- | --- | --- |
 | Istio CNI sidecars | Administrator-owned sidecar admission contract, per-Pod DNS settings, and narrowly scoped Istiod connectivity | A real sandbox passed supervised traffic, denied bypass paths, credential isolation, and stop/start checks. The gateway stayed outside the mesh. |
 | Ambient | Workload DNS-capture setting, supervisor mesh guards, and lifecycle-managed pair-specific HBONE allowances | Investigated with real sandboxes and an external interceptor/controller prototype. The standard chart does not provision that integration. |
-| Sidecars with `istio-init` | Root init-container networking capabilities | Not qualified by this example; use the Istio CNI installation for this procedure. |
+| Sidecars with `istio-init` | Root init container with `NET_ADMIN` and `NET_RAW` | Not recommended for OpenShell sandboxes; use Istio CNI. |
+
+<Warning>
+Avoid sidecar installations that inject `istio-init` into sandbox Pods. It runs as
+root with Linux networking capabilities such as `NET_ADMIN` and `NET_RAW` in the
+workload Pod. Compromise of this privileged initialization path could alter the
+Pod's shared network configuration and undermine isolation. Use Istio CNI to
+configure traffic redirection outside the workload Pod without granting those
+capabilities to its containers.
+</Warning>
 
 Use the CNI sidecar procedure below to evaluate the administrator-owned admission
 option. Ambient avoids an injected proxy token in the workload Pod, but it needs
