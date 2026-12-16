@@ -1866,8 +1866,6 @@ gateway_pod_selector = { "app.kubernetes.io/name" = "openshell", "app.kubernetes
 boundary_port = 5500
 ```
 
-
-
 The Kubernetes driver always creates the workload `NetworkPolicy` before
 releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace; the Kubernetes API does not verify
@@ -1997,69 +1995,6 @@ into the gateway pod and sets `OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET`.
 The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the
 SPIFFE Workload API, so this validation path does not require gateway access to
 the SPIRE OIDC discovery endpoint or its TLS CA.
-
-### Trusted sidecar admission
-
-`openshell.drivers.kubernetes.trusted_sidecar` is an experimental administrator-owned
-contract for one injected sidecar. Omit the table to keep the default rejection of
-projected ServiceAccount tokens in workload Pods. Sandbox requests cannot set this
-contract. It requires dedicated supervisors and rejects warm pools, user namespaces,
-and the optional app listener.
-
-The contract verifies the injected container's exact name, image, non-root UID/GID,
-and dropped capabilities. Exactly one projected token is permitted: its audience,
-path, mount location, and lifetime must match, and only the sidecar may mount it.
-Volumes in `allowed_volumes` are private to the sidecar unless explicitly listed
-in `shared_volumes`. The token volume must remain private. Use shared volumes only
-for public metadata or CA bundles. Keep the proxy UID/GID distinct from workload
-identities; prefer a digest for `image` and update the contract during mesh upgrades.
-
-For example, with Istio 1.32.1 CNI sidecars:
-
-```toml
-[openshell.drivers.kubernetes.trusted_sidecar]
-name = "istio-proxy"
-image = "docker.io/istio/proxyv2:1.32.1-distroless"
-uid = 1337
-gid = 1337
-token_volume = "istio-token"
-token_audience = "istio-ca"
-token_path = "istio-token"
-token_mount_path = "/var/run/secrets/tokens"
-max_token_expiration_seconds = 43200
-allowed_volumes = ["workload-socket", "credential-socket", "workload-certs", "istio-envoy", "istio-data", "istio-podinfo", "istio-token", "istiod-ca-cert", "istio-ca-crl"]
-shared_volumes = ["istio-podinfo", "istiod-ca-cert", "istio-ca-crl"]
-
-[openshell.drivers.kubernetes.trusted_sidecar.pod_labels]
-"sidecar.istio.io/inject" = "true"
-
-[openshell.drivers.kubernetes.trusted_sidecar.pod_annotations]
-"sidecar.istio.io/inject" = "true"
-"proxy.istio.io/config" = '{"proxyMetadata":{"ISTIO_META_DNS_CAPTURE":"false"}}'
-
-[openshell.drivers.kubernetes.trusted_sidecar.host_aliases]
-"istiod.istio-system.svc" = "10.0.0.10" # Replace with the actual Istiod Service IP.
-```
-
-`pod_labels`, `pod_annotations`, `shared_volumes`, and `host_aliases` are optional.
-The driver applies metadata and aliases to workloads and dedicated supervisors;
-metadata cannot overwrite reserved OpenShell or Agent Sandbox identity keys.
-Token expiration must be between 600 seconds and the configured maximum, which
-must not exceed 43200 seconds. Projected token volumes are inherently read-only in Kubernetes.
-Validation init containers may share the proxy identity only when they use the
-approved image, and they cannot mount private proxy volumes.
-
-The mesh injector and CNI remain operator-installed. The contract does not grant
-network access: configure narrowly scoped bootstrap egress to the mesh control
-plane separately. For this Istio example, disable DNS capture on these Pods, map
-the Istiod hostname to its Service IP, and allow TCP 15012 to Istiod. Update the
-alias when that IP changes. OpenShell's workload DNS and supervisor mediation
-remain enabled. No Istio patch is required.
-
-The mechanism is mesh-independent; each mesh's injection, token layout, and
-bootstrap connectivity need qualification. Istio CNI is the first example.
-Certificate renewal, control-plane outages, supervisor loss, multiple nodes,
-and IPv6 remain additional qualification work.
 
 ### Sandbox identity through the SPIFFE Broker API
 

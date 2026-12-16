@@ -566,15 +566,6 @@ and `openshell.ai/gateway-id`; shared Pods use the chart's supervisor selectors.
 In managed/operator workspace namespaces, allow proxy ingress on the app port
 in those namespaces as well.
 
-For server-first sandbox control traffic through a service mesh, inspect the
-control Service port name. `tcp-boundary` declares opaque TCP so client-first
-protocol sniffing does not stall the runtime-initiated TLS handshake. If an
-injected mesh proxy is rejected, check the administrator's
-`openshell.drivers.kubernetes.trusted_sidecar` contract against the actual proxy
-image, UID/GID, projected token, and volumes. The option is absent by default;
-see gateway configuration docs. Mesh control-plane bootstrap connectivity and
-DNS capture remain operator configuration.
-
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
 `global.image.registry`, and that the requested image tag exists there. Images

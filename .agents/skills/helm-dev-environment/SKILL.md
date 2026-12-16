@@ -796,12 +796,3 @@ Secret). Keep the fixture disabled
 in default profiles. Dedicated and shared supervisors expose app ports on their
 Pod IPs without app Services. Select the member owning the sandbox; automatic
 owner selection belongs to the later discovery API.
-
-## Istio sidecar experiment
-
-The opt-in fixture in
-[`e2e/kubernetes/service-mesh/README.md`](../../../e2e/kubernetes/service-mesh/README.md)
-uses the standard gateway with the administrator-owned `trusted_sidecar`
-contract and runs one real sandbox with Istio CNI sidecars. Omit the contract to
-retain the projected-token safeguard. No source patch is required. Use a
-separate namespace, private client profile, and evidence directory for the test.
