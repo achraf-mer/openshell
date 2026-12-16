@@ -1,24 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Dedicated disposable release; not an overlay for the ambient POC release.
-global:
-  image:
-    registry: docker.io
 gateway:
   image:
-    registry: docker.io
-    repository: openshell/gateway
     tag: istio-sidecar-lab
     pullPolicy: IfNotPresent
 sandboxRuntime:
   image:
-    registry: docker.io
-    repository: openshell/sandbox
     tag: istio-sidecar-lab
     pullPolicy: IfNotPresent
 supervisor:
   image:
-    registry: docker.io
-    repository: openshell/supervisor
     tag: istio-sidecar-lab
     pullPolicy: IfNotPresent
 sandbox:

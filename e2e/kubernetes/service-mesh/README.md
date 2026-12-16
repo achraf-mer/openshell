@@ -28,11 +28,14 @@ injects sidecars into its workload, supervisor, receiver, and external client.
 Run commands from the checkout root:
 
 ```shell
-CONTAINER_ENGINE=docker IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
+CONTAINER_ENGINE=docker IMAGE_REGISTRY=quay.io/ai-openshell \
+IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
   mise run build:docker:gateway
-CONTAINER_ENGINE=docker IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
+CONTAINER_ENGINE=docker IMAGE_REGISTRY=quay.io/ai-openshell \
+IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
   mise run build:docker:supervisor
-CONTAINER_ENGINE=docker IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
+CONTAINER_ENGINE=docker IMAGE_REGISTRY=quay.io/ai-openshell \
+IMAGE_TAG=istio-sidecar-lab PREBUILT_ARCH=arm64 \
   mise run build:docker:sandbox
 ```
 
