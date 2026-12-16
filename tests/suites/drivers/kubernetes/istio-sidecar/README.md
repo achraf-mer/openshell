@@ -11,7 +11,7 @@ Deployment examples and the setup guide are maintained separately under
 
 The prepared environment requires Istio 1.32.1 CNI sidecars, an enforcing CNI,
 Agent Sandbox, and a gateway with the administrator-owned `trusted_sidecar`
-contract. The test expects namespace `openshell-sidecar-lab`, an injected HTTP
+contract. The test uses the namespace selected by `OPENSHELL_TEST_KUBE_NAMESPACE`, an injected HTTP
 receiver named `upstream` on port 8080, and an injected client Pod named `outside`
 with Python and container name `agent`. The receiver must log request paths,
 return HTTP 200, and require mesh mTLS. The gateway stays outside the mesh.
@@ -21,7 +21,7 @@ and disposable-gateway settings, plus these suite-specific values:
 
 | Variable | Value |
 | --- | --- |
-| `OPENSHELL_TEST_KUBE_NAMESPACE` | `openshell-sidecar-lab` |
+| `OPENSHELL_TEST_KUBE_NAMESPACE` | Namespace containing the prepared gateway and verification Pods |
 | `OPENSHELL_TEST_PYTHON_IMAGE` | `python:3.12-alpine` |
 | `OPENSHELL_TEST_ISTIOD_IP` | Istiod Service IPv4 address |
 | `OPENSHELL_TEST_FORBIDDEN_IP` | `outside` Pod IPv4 address, with a receiver on TCP 5500 |

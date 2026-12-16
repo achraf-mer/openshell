@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use testkit::policy::Endpoint as _;
 use testkit::{Context, Result, policy};
 
-const NAMESPACE: &str = "openshell-sidecar-lab";
 const PROBE: &str = include_str!("../fixtures/probe.py");
 const APP: &str = "from http.server import HTTPServer,SimpleHTTPRequestHandler; HTTPServer(('127.0.0.1',8888),SimpleHTTPRequestHandler).serve_forever()";
 
@@ -109,17 +108,13 @@ async fn single_sandbox_sidecar_preserves_supervisor_boundary(cx: &mut Context) 
     testkit::require_disposable_gateway()?;
     cx.expect_compute_driver("kubernetes").await?;
     let cluster = Cluster::from_env().await?;
-    assert_eq!(
-        cluster.namespace(),
-        NAMESPACE,
-        "lab-only admission fixture required"
-    );
+    let namespace = cluster.namespace();
     let output = std::path::PathBuf::from(testkit::required_env(
         "OPENSHELL_TEST_ISTIO_OUTPUT",
         "local test evidence directory",
     )?);
     std::fs::create_dir_all(&output).expect("create evidence directory");
-    let upstream = format!("upstream.{NAMESPACE}.svc.cluster.local");
+    let upstream = format!("upstream.{namespace}.svc.cluster.local");
     let mut authored = policy::base();
     // The pullable Python fixture uses the driver's numeric identity.
     authored.process = None;
@@ -171,7 +166,7 @@ async fn single_sandbox_sidecar_preserves_supervisor_boundary(cx: &mut Context) 
         )
         .expect("write probe evidence");
         println!("generation {generation}: {observations}");
-        let receiver = kubectl(&["logs", "-n", NAMESPACE, "upstream", "-c", "agent"]).await?;
+        let receiver = kubectl(&["logs", "-n", namespace, "upstream", "-c", "agent"]).await?;
         assert!(
             receiver.contains("/supervised"),
             "receiver positive control missing"
@@ -198,7 +193,7 @@ except OSError: pass
 print('DIRECT_INGRESS_DENIED')"#
         );
         let outside = kubectl(&[
-            "exec", "-n", NAMESPACE, "outside", "-c", "agent", "--", "python3", "-c", &ingress,
+            "exec", "-n", namespace, "outside", "-c", "agent", "--", "python3", "-c", &ingress,
         ])
         .await?;
         assert!(outside.contains("DIRECT_INGRESS_DENIED"));
