@@ -5012,6 +5012,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+ "tracing-core",
  "tracing-subscriber",
 ]
 

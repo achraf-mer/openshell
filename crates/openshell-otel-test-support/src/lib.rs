@@ -3,9 +3,14 @@
 
 //! Shared OTLP collector fixture for `OpenShell` tracing tests.
 
+mod blocking;
 mod http;
 mod tls;
 
+pub use blocking::{
+    BlockingSpanCapture, ScopedSubscriber, assert_has_parent, assert_is_root,
+    blocking_tracing_test_lock,
+};
 pub use http::{HttpExport, OtlpHttpTestServer};
 pub use tls::{AlpnRecorder, PemIdentity, ServerTls, SilentTlsListener, TestPki};
 
@@ -129,14 +134,20 @@ const LOOPBACK_EPHEMERAL: SocketAddr =
 /// Serialize tracing tests and keep their callsites enabled process-wide.
 pub async fn tracing_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    let guard = LOCK.lock().await;
+    install_global_registry();
+    guard
+}
+
+/// `tracing` caches callsite interest process-wide. A global registry keeps
+/// callsites enabled without exporting spans from unrelated tests.
+fn install_global_registry() {
     static INITIALIZED: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {
         tracing::subscriber::set_global_default(tracing_subscriber::registry())
             .expect("test tracing subscriber installs once");
     });
-
-    let guard = LOCK.lock().await;
     std::sync::LazyLock::force(&INITIALIZED);
-    guard
 }
 
 /// An in-memory exporter and its provider. The caller supplies the tracing
