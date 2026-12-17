@@ -281,18 +281,13 @@ If the release uses `workload.kind=deployment`, this upgrade replaces the Deploy
 
 ## Publish the Gateway Service as a LoadBalancer
 
-To expose the gateway directly through a cluster load balancer, save these chart
-values in `load-balancer-values.yaml`:
+[Install or upgrade the chart](/kubernetes/setup#install-the-chart) with these
+values, replacing `gateway.example.com` with your hostname:
 
 ```yaml
 service:
   type: LoadBalancer
   servicePort: 443
-  annotations:
-    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
-  loadBalancerClass: service.k8s.aws/nlb
-  loadBalancerSourceRanges:
-    - 10.0.0.0/8
 metrics:
   enabled: false
 pkiInitJob:
@@ -300,51 +295,21 @@ pkiInitJob:
     - gateway.example.com
 ```
 
-The class and annotation above target the AWS Load Balancer Controller. Use
-settings supported by your cluster's controller. For an existing LoadBalancer,
-retain its current class, including an unset class, when preparing this values
-file. Choose a class when creating the Service or converting another Service
-type to LoadBalancer.
+The Service forwards port `443` to the gateway's `service.port` listener
+(`8080` by default). Set the port before creating sandboxes; changing it
+requires recreating them. Metrics are disabled to avoid exposing the default
+plaintext [metrics endpoint](/observability/gateway-metrics).
 
-```shell
-helm upgrade --install openshell \
-  oci://quay.io/ai-openshell/charts/openshell \
-  --version <version> \
-  --namespace openshell --create-namespace \
-  -f load-balancer-values.yaml
-```
+Optional `service.annotations`, `service.loadBalancerClass`, and
+`service.loadBalancerSourceRanges` depend on your controller. Keep an existing
+LoadBalancer's class, including an unset class; changing it requires a Service
+migration and may change its address. Source ranges do not restrict allocated
+node ports.
 
-The Service exposes `service.servicePort` and forwards to the gateway's
-`service.port` listener (`8080` by default). Leave `service.servicePort` unset to
-expose the listener port. Sandbox callbacks, shared supervisor connections,
-Gateway API backends, and the chart-managed Envoy discovery client use the
-Service port. Explicit callback and discovery endpoint overrides stay unchanged.
-Set the port before creating sandboxes: changing it requires recreating existing
-sandboxes to update their callback endpoint.
-
-`service.loadBalancerClass` and `service.loadBalancerSourceRanges` require
-`service.type: LoadBalancer`. While the Service remains a LoadBalancer,
-Kubernetes does not allow changing its class, including adding a class to an
-existing classless LoadBalancer. To use a different class, plan a Service
-migration that may replace the load balancer and change its external address.
-Source-range enforcement depends on the load balancer controller and does not
-restrict the node ports Kubernetes allocates for a LoadBalancer Service.
-
-The load balancer also publishes the metrics port when `metrics.enabled` is
-`true`. Metrics are plaintext and unauthenticated by default; this example
-disables them. To retain metrics, configure access restrictions and optional
-TLS as described in [Gateway Metrics](/observability/gateway-metrics).
-
-The gateway terminates TLS, so its certificate must cover the address clients
-dial. Set `pkiInitJob.serverDnsNames` or `pkiInitJob.serverIpAddresses` at first
-install; changing them later does not reissue existing built-in certificates.
-For managed server certificates, use
-[cert-manager](/kubernetes/managing-certificates).
-After the Service receives an external address, point `gateway.example.com` at
-it. The values above use the chart's default mTLS user authentication. Install
-the [TLS client bundle](/kubernetes/setup#install-the-tls-client-bundle) under the
-`k8s` CLI profile as shown there, then register the external endpoint with the
-same profile name:
+Point your hostname at the load balancer and install the
+[TLS client bundle](/kubernetes/setup#install-the-tls-client-bundle) under the
+`k8s` CLI profile. Set certificate names at first install; later PKI values
+changes do not reissue existing certificates. Register the endpoint:
 
 ```shell
 OPENSHELL_LOCAL_TLS_DIR="$HOME/.config/openshell/gateways/k8s/mtls" \
@@ -352,16 +317,10 @@ OPENSHELL_LOCAL_TLS_DIR="$HOME/.config/openshell/gateways/k8s/mtls" \
 openshell --gateway k8s sandbox list
 ```
 
-`OPENSHELL_LOCAL_TLS_DIR` pins certificate discovery to this profile so a
-package-managed local gateway's bundle does not replace the Kubernetes bundle.
-`--local` selects certificate-based CLI registration; the endpoint remains the
-load balancer address. For OIDC, configure the gateway issuer and audience as
-shown in [Access Control](/kubernetes/access-control#oidc-user-authentication),
-trust the gateway's server CA, and register the CLI with matching OIDC settings.
-
-This publishes the control-plane endpoint. Sandbox application ingress is
-configured separately; see [Route Sandbox Service Traffic](#route-sandbox-service-traffic)
-and the [Envoy service router](/how-it-works/gateways/service-router).
+The environment variable preserves this bundle when a local gateway is
+installed; `--local` selects certificate-based registration. For OIDC, see
+[Access Control](/kubernetes/access-control#oidc-user-authentication). Configure
+[sandbox application ingress](#route-sandbox-service-traffic) separately.
 
 ## SSH Relay
 

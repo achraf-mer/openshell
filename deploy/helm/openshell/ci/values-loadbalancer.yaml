@@ -2,11 +2,6 @@
 service:
   type: LoadBalancer
   servicePort: 443
-  annotations:
-    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
-  loadBalancerClass: service.k8s.aws/nlb
-  loadBalancerSourceRanges:
-    - 10.0.0.0/8
 metrics:
   enabled: false
 pkiInitJob:
