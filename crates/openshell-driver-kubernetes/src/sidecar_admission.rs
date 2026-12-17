@@ -258,6 +258,11 @@ impl TrustedSidecarConfig {
             if container["name"] == native["name"] {
                 // Mesh admission may rewrite health probes. Execution, identity,
                 // environment, and credential mounts remain driver-owned.
+                for probe in ["readinessProbe", "livenessProbe", "startupProbe"] {
+                    if container[probe]["exec"] != native[probe]["exec"] {
+                        return false;
+                    }
+                }
                 for field in [
                     "image",
                     "command",
@@ -484,7 +489,7 @@ fn native_environment_matches(actual: &Value, expected: &Value) -> bool {
         }
         value
     };
-    contains_expected(&normalize(actual), &normalize(expected))
+    normalize(actual) == normalize(expected)
 }
 
 fn contains_expected(actual: &Value, expected: &Value) -> bool {
@@ -785,7 +790,7 @@ mod tests {
         let (expected, admitted) = supervisor_fixture();
         assert!(contract.permits_supervisor(&admitted, &expected));
         let original = serde_json::to_value(admitted).unwrap();
-        for mutation in 0..9 {
+        for mutation in 0..10 {
             let mut changed = original.clone();
             match mutation {
                 0 => changed["spec"]["initContainers"][0]["volumeMounts"]
@@ -813,6 +818,10 @@ mod tests {
                     changed["spec"]["containers"][0]["envFrom"] =
                         json!([{"secretRef":{"name":"unapproved"}}]);
                 }
+                8 => {
+                    changed["spec"]["containers"][0]["readinessProbe"] =
+                        json!({"exec":{"command":["read-credentials"]}});
+                }
                 _ => changed["spec"]["containers"][0]["securityContext"]["runAsUser"] = json!(1337),
             }
             let pod: Pod = serde_json::from_value(changed).unwrap();
@@ -821,5 +830,17 @@ mod tests {
                 "accepted supervisor mutation {mutation}"
             );
         }
+    }
+    #[test]
+    fn empty_native_environment_values_cannot_gain_a_source() {
+        let expected = json!([{"name":"CAPABILITIES","value":""}]);
+        assert!(native_environment_matches(
+            &json!([{"name":"CAPABILITIES"}]),
+            &expected
+        ));
+        assert!(!native_environment_matches(
+            &json!([{"name":"CAPABILITIES","value":"","valueFrom":{"secretKeyRef":{"name":"other","key":"token"}}}]),
+            &expected
+        ));
     }
 }
