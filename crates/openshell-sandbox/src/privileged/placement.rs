@@ -1,24 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Placement of privileged (true guest root) workload processes.
+//! The holder is PID 1 in the workload's private PID, mount, cgroup and network
+//! namespaces.
 //!
-//! A long-lived `workload-hold` helper child holds the workload's dedicated
-//! mount namespace (pivoted into the separate workload rootfs with
-//! `MS_REC | MS_PRIVATE`), child PID namespace (where it is workload PID 1),
-//! child cgroup namespace (under the runtime-owned freezer cgroup), and
-//! loopback-only network namespace (`CLONE_NEWNET`, `lo` up).
-//!
-//! Every workload process (main, exec, PTY, SFTP) is spawned on the
-//! `WorkloadLauncher` thread:
-//! 1. The launcher switches `pid_ns_for_children` to `workload_pid_ns`, forks
-//!    the child into the workload PID namespace, and restores its own PID ns.
-//! 2. Between `fork` and `exec` (`pre_exec`, async-signal-safe), the child
-//!    writes itself into the workload cgroup, enters the holder's cgroup, net,
-//!    and mount namespaces, stays guest `UID 0`, drops only kernel-escape
-//!    capabilities (`CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`,
-//!    `CAP_BPF`, `CAP_PERFMON`), opens its session/PTY, `chdir`s to `workdir`,
-//!    and installs the minimal privileged seccomp filter (`io_uring` + nested
-//!    `NEW_LISTENER` blocked, no `PR_SET_NO_NEW_PRIVS`).
+//! The launcher selects the child PID namespace before fork. The
+//! child joins the remaining namespaces and installs seccomp before dropping
+//! kernel-escape capabilities. It keeps UID 0 in the guest's user namespace.
 
 #![allow(unsafe_code)]
 
@@ -140,6 +127,20 @@ fn drop_all_capabilities() -> io::Result<()> {
 
 fn cstring(value: &str) -> io::Result<CString> {
     CString::new(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+pub(super) fn mount_fs(
+    fs: &str,
+    target: impl AsRef<Path>,
+    flags: libc::c_ulong,
+    options: Option<&str>,
+) -> io::Result<()> {
+    let kind = cstring(fs)?;
+    let path = target.as_ref();
+    let target = CString::new(path.as_os_str().as_encoded_bytes())?;
+    let data = options.map(cstring).transpose()?;
+    mount_call(Some(&kind), &target, Some(&kind), flags, data.as_ref())
+        .map_err(|e| io::Error::new(e.kind(), format!("mount {fs} on {}: {e}", path.display())))
 }
 
 fn mount_call(
@@ -333,6 +334,12 @@ struct CharDeviceSpec {
     mode: u32,
 }
 
+pub(super) fn gpu_device_numbers() -> impl Iterator<Item = u32> {
+    collect_gpu_char_devices()
+        .into_iter()
+        .map(|dev| (dev.major << 20) | dev.minor)
+}
+
 fn collect_gpu_char_devices() -> Vec<CharDeviceSpec> {
     use std::os::unix::fs::FileTypeExt as _;
 
@@ -390,29 +397,25 @@ fn mknod_char_device(path: &Path, major: u32, minor: u32, mode: u32) -> io::Resu
     Ok(())
 }
 
-fn setup_minimal_dev(gpu_devices: &[CharDeviceSpec]) -> io::Result<()> {
-    let dev_t = cstring("/dev")?;
-    let tmpfs = cstring("tmpfs")?;
-    let dev_opts = cstring("mode=0755,size=64k")?;
-    std::fs::create_dir_all("/dev")?;
-    mount_call(
-        Some(&tmpfs),
-        &dev_t,
-        Some(&tmpfs),
-        libc::MS_NOSUID | libc::MS_NOEXEC,
-        Some(&dev_opts),
-    )
-    .map_err(|e| io::Error::new(e.kind(), format!("mount minimal /dev tmpfs: {e}")))?;
+pub(super) const BASIC_DEVICES: &[(&str, u32, u32)] = &[
+    ("null", 1, 3),
+    ("zero", 1, 5),
+    ("full", 1, 7),
+    ("random", 1, 8),
+    ("urandom", 1, 9),
+    ("tty", 5, 0),
+];
 
-    for (name, major, minor, mode) in [
-        ("null", 1, 3, 0o666),
-        ("zero", 1, 5, 0o666),
-        ("full", 1, 7, 0o666),
-        ("random", 1, 8, 0o666),
-        ("urandom", 1, 9, 0o666),
-        ("tty", 5, 0, 0o666),
-    ] {
-        mknod_char_device(&Path::new("/dev").join(name), major, minor, mode)?;
+fn setup_minimal_dev(gpu_devices: &[CharDeviceSpec]) -> io::Result<()> {
+    std::fs::create_dir_all("/dev")?;
+    mount_fs(
+        "tmpfs",
+        "/dev",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        Some("mode=0755,size=64k"),
+    )?;
+    for &(name, major, minor) in BASIC_DEVICES {
+        mknod_char_device(&Path::new("/dev").join(name), major, minor, 0o666)?;
     }
     for dev in gpu_devices {
         mknod_char_device(
@@ -464,7 +467,7 @@ fn remount_path_read_only(path: &str) {
 /// `/proc` (with `/proc/sys` read-only), read-only `/sys`, `/dev/shm`, and
 /// read-only `/etc/openshell-tls`, signals readiness on stdout (`"OK\n"`),
 /// and reaps workload orphans until signaled to exit.
-pub fn run_workload_hold(workload_root: &Path, has_cgroup_v2: bool) -> io::Result<()> {
+pub fn run_workload_hold(workload_root: &Path) -> io::Result<()> {
     // Bring up loopback in the fresh CLONE_NEWNET namespace.
     crate::linux::netif::loopback_up()?;
 
@@ -525,21 +528,13 @@ pub fn run_workload_hold(workload_root: &Path, has_cgroup_v2: bool) -> io::Resul
         if pivot_target.join(".openshell").is_dir() {
             let parts = components("/.openshell")?;
             let target_fd = open_beneath_no_follow(root_fd, &parts, false)?;
-            let tmpfs = cstring("tmpfs")?;
-            let dot = cstring(".")?;
-            let opts = cstring("size=4k,mode=0555")?;
-            // SAFETY: `fchdir` pins `/.openshell` inside the workload root.
-            if unsafe { libc::fchdir(target_fd.as_raw_fd()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            mount_call(
-                Some(&tmpfs),
-                &dot,
-                Some(&tmpfs),
+            rustix::process::fchdir(&target_fd)?;
+            mount_fs(
+                "tmpfs",
+                ".",
                 libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                Some(&opts),
-            )
-            .map_err(|e| io::Error::new(e.kind(), format!("mask /.openshell: {e}")))?;
+                Some("size=4k,mode=0555"),
+            )?;
         }
     }
     if Path::new(RUNTIME_TLS_DIR).is_dir() {
@@ -557,12 +552,9 @@ pub fn run_workload_hold(workload_root: &Path, has_cgroup_v2: bool) -> io::Resul
 
     // Pivot into workload_root and unmount the old runtime root completely so
     // no runtime paths exist in the workload's mount namespace.
-    // SAFETY: `root_fd` is an open directory descriptor to the workload root.
-    if unsafe { libc::fchdir(root_fd) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    rustix::process::fchdir(&root_dir)?;
     drop(root_dir);
-    let dot = cstring(".")?;
+    let dot = c".";
     // SAFETY: `dot` is a valid NUL-terminated path for `pivot_root(".", ".")`.
     if unsafe { libc::syscall(libc::SYS_pivot_root, dot.as_ptr(), dot.as_ptr()) } != 0 {
         let e = io::Error::last_os_error();
@@ -573,26 +565,12 @@ pub fn run_workload_hold(workload_root: &Path, has_cgroup_v2: bool) -> io::Resul
         let e = io::Error::last_os_error();
         return Err(io::Error::new(e.kind(), format!("umount old root: {e}")));
     }
-    // SAFETY: `slash` is a valid NUL-terminated path `"/"`.
-    if unsafe { libc::chdir(slash.as_ptr()) } != 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(e.kind(), format!("chdir /: {e}")));
-    }
+    rustix::process::chdir("/")?;
 
-    // Mount a fresh /proc for this child PID namespace so guest PID 1
-    // (openshell-sandbox) is completely invisible to workload processes, and
-    // remount sensitive procfs control trees read-only.
-    let proc_t = cstring("/proc")?;
-    let proc_fs = cstring("proc")?;
-    let _ = std::fs::create_dir_all("/proc");
-    mount_call(
-        Some(&proc_fs),
-        &proc_t,
-        Some(&proc_fs),
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        None,
-    )
-    .map_err(|e| io::Error::new(e.kind(), format!("mount /proc: {e}")))?;
+    // Mount procfs from inside the child PID namespace to hide the shim.
+    let restricted = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    std::fs::create_dir_all("/proc")?;
+    mount_fs("proc", "/proc", restricted, None)?;
     for ro_proc in [
         "/proc/sys",
         "/proc/sysrq-trigger",
@@ -603,62 +581,26 @@ pub fn run_workload_hold(workload_root: &Path, has_cgroup_v2: bool) -> io::Resul
         remount_path_read_only(ro_proc);
     }
 
-    // Mount a fresh read-only /sys for the workload's isolated network namespace
-    // so no host submounts (/sys/fs/bpf, /sys/kernel/security) or init_net
-    // interfaces leak into the workload.
-    let sys_t = cstring("/sys")?;
-    let sys_fs = cstring("sysfs")?;
-    let _ = std::fs::create_dir_all("/sys");
-    mount_call(
-        Some(&sys_fs),
-        &sys_t,
-        Some(&sys_fs),
-        libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        None,
-    )
-    .map_err(|e| io::Error::new(e.kind(), format!("mount /sys: {e}")))?;
-
-    // Mount a minimal tmpfs /dev (no block devices), fresh /dev/pts, /dev/shm
-    // (needed by Chrome), and optional /sys/fs/cgroup.
+    // Fresh sysfs exposes only the workload net namespace and no shim submounts.
+    std::fs::create_dir_all("/sys")?;
+    mount_fs("sysfs", "/sys", restricted | libc::MS_RDONLY, None)?;
     setup_minimal_dev(&gpu_devices)?;
-    let _ = std::fs::create_dir_all("/dev/pts");
-    let _ = std::fs::create_dir_all("/dev/shm");
+    std::fs::create_dir_all("/dev/pts")?;
+    std::fs::create_dir_all("/dev/shm")?;
     let _ = std::fs::create_dir_all("/tmp");
-    let devpts = cstring("devpts")?;
-    let devpts_t = cstring("/dev/pts")?;
-    let devpts_opts = cstring("newinstance,ptmxmode=0666,mode=0620")?;
-    mount_call(
-        Some(&devpts),
-        &devpts_t,
-        Some(&devpts),
+    mount_fs(
+        "devpts",
+        "/dev/pts",
         libc::MS_NOSUID | libc::MS_NOEXEC,
-        Some(&devpts_opts),
-    )
-    .map_err(|e| io::Error::new(e.kind(), format!("mount /dev/pts: {e}")))?;
-    let tmpfs = cstring("tmpfs")?;
-    let shm_t = cstring("/dev/shm")?;
-    let shm_opts = cstring("mode=1777,size=512m")?;
-    mount_call(
-        Some(&tmpfs),
-        &shm_t,
-        Some(&tmpfs),
+        Some("newinstance,ptmxmode=0666,mode=0620"),
+    )?;
+    mount_fs(
+        "tmpfs",
+        "/dev/shm",
         libc::MS_NOSUID | libc::MS_NODEV,
-        Some(&shm_opts),
-    )
-    .map_err(|e| io::Error::new(e.kind(), format!("mount /dev/shm: {e}")))?;
-    if has_cgroup_v2 {
-        let cgroup2 = cstring("cgroup2")?;
-        let cgroup_t = cstring("/sys/fs/cgroup")?;
-        let _ = std::fs::create_dir_all("/sys/fs/cgroup");
-        mount_call(
-            Some(&cgroup2),
-            &cgroup_t,
-            Some(&cgroup2),
-            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-            None,
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("mount /sys/fs/cgroup: {e}")))?;
-    }
+        Some("mode=1777,size=512m"),
+    )?;
+    mount_fs("cgroup2", "/sys/fs/cgroup", restricted, None)?;
 
     // Harden workload PID 1 before signaling readiness: install the privileged
     // seccomp filter, disable core dumps / privilege escalation, and drop all
@@ -707,52 +649,49 @@ pub enum ChildSession {
 /// Manages the pinned workload namespaces and places every workload child.
 pub struct PrivilegedPlacement {
     workload_root: PathBuf,
+    // A path on the holder's pivoted mount tree, never the shim's /newroot.
+    pivot_root: OwnedFd,
     holder: Mutex<Child>,
     holder_pid: u32,
     init_pid_ns: OwnedFd,
     workload_pid_ns: OwnedFd,
     workload_mnt_ns: OwnedFd,
     workload_net_ns: OwnedFd,
-    workload_cgroup_ns: Option<OwnedFd>,
-    workload_cgroup_procs: Option<CString>,
+    workload_cgroup_ns: OwnedFd,
+    workload_cgroup_procs: CString,
     workload_net_inum: u32,
+}
+
+// Called after fork. A prebuilt C string keeps open and write allocation-free.
+fn join_cgroup(procs: &std::ffi::CStr) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    let fd = open(procs, OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty())?;
+    if rustix::io::write(&fd, b"0\n")? != 2 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
 }
 
 impl PrivilegedPlacement {
     /// Start the `workload-hold` namespace holder and pin all workload namespace fds.
-    pub fn start(workload_root: PathBuf, has_cgroup_v2: bool) -> io::Result<Self> {
+    pub fn start(workload_root: PathBuf) -> io::Result<Self> {
         let exe = std::env::current_exe()?;
         let init_pid_ns = File::open("/proc/self/ns/pid")?.into();
 
-        // Prepare cgroup v2 subtree if available:
-        // /sys/fs/cgroup/openshell-workload               (freezer owned by shim)
-        // /sys/fs/cgroup/openshell-workload/init          (workload's cgroupns root)
-        // /sys/fs/cgroup/openshell-workload/init/workload (leaf cgroup for processes)
-        // Placing processes in a leaf child avoids EBUSY if a workload (e.g. systemd)
-        // enables `cgroup.subtree_control` on its cgroupns root `init/`.
-        let (init_cgroup_procs, app_cgroup_procs) = if has_cgroup_v2 {
-            let _ = std::fs::create_dir_all(WORKLOAD_CGROUP_APP_DIR);
-            // Enable controllers on the parent if possible (best effort).
-            let _ = std::fs::write(
-                Path::new(WORKLOAD_CGROUP_DIR).join("cgroup.subtree_control"),
-                "+cpu +memory +pids",
-            );
-            (
-                Some(cstring(&format!(
-                    "{WORKLOAD_CGROUP_INIT_DIR}/cgroup.procs"
-                ))?),
-                Some(cstring(&format!("{WORKLOAD_CGROUP_APP_DIR}/cgroup.procs"))?),
-            )
-        } else {
-            (None, None)
-        };
+        std::fs::create_dir_all(WORKLOAD_CGROUP_APP_DIR)?;
+        // Controller delegation is best effort. Placement in the freezer is mandatory.
+        let _ = std::fs::write(
+            Path::new(WORKLOAD_CGROUP_DIR).join("cgroup.subtree_control"),
+            "+cpu +memory +pids",
+        );
+        let init_procs = cstring(&format!("{WORKLOAD_CGROUP_INIT_DIR}/cgroup.procs"))?;
+        let app_procs = cstring(&format!("{WORKLOAD_CGROUP_APP_DIR}/cgroup.procs"))?;
 
         // Fork the holder into its own PID, mount, network, and cgroup namespaces.
         // We unshare(CLONE_NEWPID) on a short-lived helper thread so the main
         // runtime thread's `pid_ns_for_children` is never disturbed.
         let root_arg = workload_root.clone();
-        let init_cg_pre = init_cgroup_procs;
-        let app_cg_pre = app_cgroup_procs.clone();
+        let holder_procs = app_procs.clone();
         let holder = std::thread::Builder::new()
             .name("openshell-holder-spawn".to_string())
             .spawn(move || -> io::Result<Child> {
@@ -762,16 +701,7 @@ impl PrivilegedPlacement {
                     return Err(io::Error::last_os_error());
                 }
                 let mut cmd = Command::new(&exe);
-                cmd.args([
-                    WORKLOAD_HOLD_ROLE,
-                    "--root",
-                    root_arg.to_str().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 workload root")
-                    })?,
-                ]);
-                if !has_cgroup_v2 {
-                    cmd.arg("--no-cgroupv2");
-                }
+                cmd.args([WORKLOAD_HOLD_ROLE, "--root"]).arg(root_arg);
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::inherit());
@@ -779,37 +709,15 @@ impl PrivilegedPlacement {
                 // SAFETY: pre_exec runs only async-signal-safe syscalls.
                 unsafe {
                     cmd.pre_exec(move || {
-                        if let Some(ref procs_path) = init_cg_pre {
-                            let fd =
-                                libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                            if fd < 0 {
-                                return Err(io::Error::last_os_error());
-                            }
-                            let written = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                            let write_err = io::Error::last_os_error();
-                            libc::close(fd);
-                            if written != 2 {
-                                return Err(write_err);
-                            }
-                        }
-                        let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWNET;
-                        if init_cg_pre.is_some() {
-                            flags |= libc::CLONE_NEWCGROUP;
-                        }
-                        if libc::unshare(flags) != 0 {
+                        join_cgroup(&init_procs)?;
+                        if libc::unshare(
+                            libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWCGROUP,
+                        ) != 0
+                        {
                             return Err(io::Error::last_os_error());
                         }
-                        // Move holder out of the cgroupns root into the leaf
-                        // `workload` cgroup so `init/` has no direct processes.
-                        if let Some(ref app_path) = app_cg_pre {
-                            let fd =
-                                libc::open(app_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                            if fd >= 0 {
-                                let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                                libc::close(fd);
-                            }
-                        }
-                        Ok(())
+                        // Leave the cgroup namespace root empty for controller delegation.
+                        join_cgroup(&holder_procs)
                     });
                 }
                 cmd.spawn()
@@ -846,12 +754,11 @@ impl PrivilegedPlacement {
         #[allow(clippy::cast_possible_truncation)]
         let workload_net_inum = net_file.metadata()?.ino() as u32;
         let workload_net_ns: OwnedFd = net_file.into();
-        let workload_cgroup_ns = has_cgroup_v2
-            .then(|| File::open(format!("/proc/{holder_pid}/ns/cgroup")).map(Into::into))
-            .transpose()?;
-
+        let workload_cgroup_ns = File::open(format!("/proc/{holder_pid}/ns/cgroup"))?.into();
+        let pivot_root = File::open(format!("/proc/{holder_pid}/root"))?.into();
         Ok(Self {
             workload_root,
+            pivot_root,
             holder: Mutex::new(holder),
             holder_pid,
             init_pid_ns,
@@ -859,7 +766,7 @@ impl PrivilegedPlacement {
             workload_mnt_ns,
             workload_net_ns,
             workload_cgroup_ns,
-            workload_cgroup_procs: app_cgroup_procs,
+            workload_cgroup_procs: app_procs,
             workload_net_inum,
         })
     }
@@ -867,6 +774,11 @@ impl PrivilegedPlacement {
     #[must_use]
     pub fn workload_root(&self) -> &Path {
         &self.workload_root
+    }
+
+    #[must_use]
+    pub fn pivot_root(&self) -> &OwnedFd {
+        &self.pivot_root
     }
 
     #[must_use]
@@ -908,7 +820,7 @@ impl PrivilegedPlacement {
         let mut hardening: ChildHardeningProgram = child_seccomp::prepare_privileged()?;
         let mnt_fd = self.workload_mnt_ns.as_raw_fd();
         let net_fd = self.workload_net_ns.as_raw_fd();
-        let cgroup_fd = self.workload_cgroup_ns.as_ref().map(AsRawFd::as_raw_fd);
+        let cgroup_fd = self.workload_cgroup_ns.as_raw_fd();
         let cgroup_procs = self.workload_cgroup_procs.clone();
         let workdir_c = cstring(if workdir.is_empty() { "/" } else { workdir })?;
         let slash_c = cstring("/")?;
@@ -917,34 +829,17 @@ impl PrivilegedPlacement {
         // and async-signal-safe Linux syscalls.
         unsafe {
             cmd.pre_exec(move || {
-                // 1. Place child into the runtime-owned workload cgroup before
-                // entering the child's cgroup namespace.
-                if let Some(ref procs_path) = cgroup_procs {
-                    let fd = libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                    if fd < 0 {
+                // Join the leaf before switching to the holder's cgroup namespace.
+                join_cgroup(&cgroup_procs)?;
+                for (fd, ns) in [
+                    (cgroup_fd, libc::CLONE_NEWCGROUP),
+                    (net_fd, libc::CLONE_NEWNET),
+                    (mnt_fd, libc::CLONE_NEWNS),
+                ] {
+                    if libc::setns(fd, ns) != 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    let written = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                    let write_err = io::Error::last_os_error();
-                    libc::close(fd);
-                    if written != 2 {
-                        return Err(write_err);
-                    }
                 }
-                if let Some(cg_fd) = cgroup_fd
-                    && libc::setns(cg_fd, libc::CLONE_NEWCGROUP) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                // 2. Enter the loopback-only workload network namespace and the
-                // pivoted workload mount namespace.
-                if libc::setns(net_fd, libc::CLONE_NEWNET) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::setns(mnt_fd, libc::CLONE_NEWNS) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // 3. Session / controlling terminal setup.
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -954,16 +849,12 @@ impl PrivilegedPlacement {
                         return Err(io::Error::last_os_error());
                     }
                 }
-                // 4. Switch to workdir (falling back to "/" if absent).
                 if libc::chdir(workdir_c.as_ptr()) != 0 {
                     let _ = libc::chdir(slash_c.as_ptr());
                 }
-                // 5. Install the privileged seccomp filter (blocks io_uring and
-                // nested NEW_LISTENER) BEFORE dropping caps (no PR_SET_NO_NEW_PRIVS).
+                // Install seccomp while CAP_SYS_ADMIN is effective.
                 hardening.install_privileged()?;
-                // 6. Keep guest UID/GID 0, dropping only kernel-escape capabilities.
-                drop_kernel_escape_capabilities()?;
-                Ok(())
+                drop_kernel_escape_capabilities()
             });
         }
         Ok(())
@@ -978,75 +869,46 @@ impl PrivilegedPlacement {
     }
 }
 
-/// Open `/proc/self/exe` in the shim's mount namespace with `O_RDONLY | O_CLOEXEC`.
-///
-/// Children placed inside workload namespaces can execute this descriptor via
-/// [`install_execveat`] without resolving `/proc/self/exe` in a guest-writable
-/// mount namespace.
-pub fn open_self_exe() -> io::Result<OwnedFd> {
-    // SAFETY: static NUL-terminated path; returned fd is checked for `< 0`.
-    let fd = unsafe { libc::open(c"/proc/self/exe".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just returned by `open(2)` and is valid.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Register a `pre_exec` hook on `command` that invokes
-/// `execveat(exe_fd, "", argv, [NULL], AT_EMPTY_PATH)` after earlier `pre_exec`
-/// hooks (such as [`PrivilegedPlacement::install`]) have completed.
-///
-/// The caller must keep the returned [`OwnedFd`] alive until `command.spawn()`
-/// returns so the forked child inherits the descriptor.
-pub fn install_execveat(
+/// Pin the helper in the shim's mount namespace. The command owns both
+/// descriptors until spawn, so a workload overmount of /proc cannot redirect it.
+pub(crate) fn install_sftp_exec(
     command: &mut Command,
-    exe_fd: OwnedFd,
-    inherit_fd: Option<OwnedFd>,
-    argv_cstrings: Vec<CString>,
-) -> (OwnedFd, Option<OwnedFd>) {
-    struct ExecveatArgs {
-        _storage: Vec<CString>,
-        ptrs: Vec<*const libc::c_char>,
-    }
-    // SAFETY: `ptrs` points into `_storage`'s heap buffers which are never
-    // mutated after construction and are dropped together with `ptrs`.
-    unsafe impl Send for ExecveatArgs {}
-    // SAFETY: `ExecveatArgs` is immutable after construction and contains no
-    // interior mutability.
-    unsafe impl Sync for ExecveatArgs {}
-
-    let raw_fd = exe_fd.as_raw_fd();
-    let inherit_raw_fd = inherit_fd.as_ref().map(AsRawFd::as_raw_fd);
-    let mut ptrs: Vec<*const libc::c_char> = argv_cstrings.iter().map(|arg| arg.as_ptr()).collect();
-    ptrs.push(std::ptr::null());
-    let exec_args = ExecveatArgs {
-        _storage: argv_cstrings,
-        ptrs,
-    };
-    // SAFETY: `pre_exec` runs async-signal-safely after `fork` with no heap
-    // allocations; `exec_args` is moved as a whole into the closure.
+    workspace: &crate::sftp::WorkspaceRoot,
+) -> io::Result<()> {
+    let exe = File::open("/proc/self/exe")?;
+    let root_fd = rustix::io::fcntl_dupfd_cloexec(workspace.as_fd(), 3)?;
+    let role = cstring(super::SFTP_ROLE)?;
+    let root = CString::new(workspace.path().as_os_str().as_encoded_bytes())?;
+    let number = cstring(&root_fd.as_raw_fd().to_string())?;
+    // SAFETY: the closure owns the strings and descriptors. After fork we
+    // build argv on the stack and perform only fcntl and execveat.
     unsafe {
         command.pre_exec(move || {
-            if let Some(fd) = inherit_raw_fd
-                && libc::fcntl(fd, libc::F_SETFD, 0) != 0
-            {
+            if libc::fcntl(root_fd.as_raw_fd(), libc::F_SETFD, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let args = &exec_args;
+            let argv = [
+                c"openshell-sandbox".as_ptr(),
+                role.as_ptr(),
+                c"--root".as_ptr(),
+                root.as_ptr(),
+                c"--root-fd".as_ptr(),
+                number.as_ptr(),
+                std::ptr::null(),
+            ];
             let envp: [*const libc::c_char; 1] = [std::ptr::null()];
             libc::syscall(
                 libc::SYS_execveat,
-                raw_fd,
+                exe.as_raw_fd(),
                 c"".as_ptr(),
-                args.ptrs.as_ptr(),
+                argv.as_ptr(),
                 envp.as_ptr(),
                 libc::AT_EMPTY_PATH,
             );
             Err(io::Error::last_os_error())
         });
     }
-    (exe_fd, inherit_fd)
+    Ok(())
 }
 
 impl Drop for PrivilegedPlacement {

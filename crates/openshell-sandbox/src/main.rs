@@ -1985,21 +1985,11 @@ fn run_privileged_role(role: &str, args: &[String]) -> Option<Result<()>> {
             WORKLOAD_HOLD_ROLE => {
                 return Some(match args {
                     [flag, root] if flag == "--root" => {
-                        openshell_sandbox::privileged::placement::run_workload_hold(
-                            Path::new(root),
-                            true,
-                        )
-                        .into_diagnostic()
-                    }
-                    [flag, root, no_cg] if flag == "--root" && no_cg == "--no-cgroupv2" => {
-                        openshell_sandbox::privileged::placement::run_workload_hold(
-                            Path::new(root),
-                            false,
-                        )
-                        .into_diagnostic()
+                        openshell_sandbox::privileged::placement::run_workload_hold(Path::new(root))
+                            .into_diagnostic()
                     }
                     _ => Err(miette::miette!(
-                        "usage: openshell-sandbox {WORKLOAD_HOLD_ROLE} --root <DIR> [--no-cgroupv2]"
+                        "usage: openshell-sandbox {WORKLOAD_HOLD_ROLE} --root <DIR>"
                     )),
                 });
             }
@@ -2011,22 +2001,13 @@ fn run_privileged_role(role: &str, args: &[String]) -> Option<Result<()>> {
             }
             SFTP_ROLE => {
                 return Some(match args {
-                    [flag, root] if flag == "--root" => {
-                        openshell_sandbox::privileged::run_sftp_helper(root.into(), None)
-                    }
                     [flag, root, fd_flag, raw_fd] if flag == "--root" && fd_flag == "--root-fd" => {
-                        match raw_fd.parse::<i32>() {
-                            Ok(fd) => openshell_sandbox::privileged::run_sftp_helper(
-                                root.into(),
-                                Some(fd),
-                            ),
-                            Err(error) => {
-                                Err(miette::miette!("invalid --root-fd '{raw_fd}': {error}"))
-                            }
-                        }
+                        raw_fd.parse().into_diagnostic().and_then(|fd| {
+                            openshell_sandbox::privileged::run_sftp_helper(root.into(), fd)
+                        })
                     }
                     _ => Err(miette::miette!(
-                        "usage: openshell-sandbox {SFTP_ROLE} --root <DIR> [--root-fd <FD>]"
+                        "usage: openshell-sandbox {SFTP_ROLE} --root <DIR> --root-fd <FD>"
                     )),
                 });
             }

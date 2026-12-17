@@ -49,26 +49,10 @@ impl WorkspaceRoot {
         })
     }
 
-    pub(crate) fn open_in_root(root_dir: &Path, path: &Path) -> io::Result<Self> {
-        if root_dir == Path::new("/") {
-            return Self::open(path);
-        }
-        let root_fd = openat2(
-            rustix::fs::CWD,
-            root_dir,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )?;
-        let rel = path.strip_prefix("/").unwrap_or(path);
-        let rel = if rel.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            rel
-        };
+    pub(crate) fn open_in_root(root_fd: &impl AsFd, path: &Path) -> io::Result<Self> {
         let fd = openat2(
-            &root_fd,
-            rel,
+            root_fd,
+            path,
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
             ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS,
@@ -814,6 +798,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, workload_root.join("linked")).unwrap();
 
+        let workload_root = StdFile::open(workload_root).unwrap();
         let pinned = WorkspaceRoot::open_in_root(&workload_root, Path::new("/sandbox")).unwrap();
         assert_eq!(pinned.path(), Path::new("/sandbox"));
         assert!(WorkspaceRoot::open_in_root(&workload_root, Path::new("/linked")).is_err());

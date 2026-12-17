@@ -3527,6 +3527,18 @@ impl KubernetesComputeDriver {
             .find(|container| container.name == "agent")
             .ok_or_else(|| fail("agent container missing"))?;
         if privileged_runtime_class.is_some() {
+            if spec.host_users == Some(false) {
+                return Err(fail(
+                    "privileged workload requires the guest's initial user namespace",
+                ));
+            }
+            for mount in agent.volume_mounts.iter().flatten() {
+                validate_kubernetes_protected_mount_target(
+                    &mount.mount_path,
+                    openshell_core::container_paths::OCI_RUNTIME_MOUNT_ROOTS,
+                )
+                .map_err(|error| fail(&error))?;
+            }
             if spec.containers.len() != 1 {
                 return Err(fail(
                     "privileged workload Pod must contain exactly one container",
@@ -9180,6 +9192,22 @@ fn sandbox_to_k8s_spec(
     params: &SandboxPodParams<'_>,
 ) -> Result<serde_json::Value, String> {
     let driver_config = kubernetes_driver_config_for_spec(spec)?;
+    if params.privileged {
+        if params.privileged_runtime_class_name.is_empty() {
+            return Err("privileged sandboxes require privileged_runtime_class_name".into());
+        }
+        if spec
+            .and_then(|s| s.template.as_ref())
+            .and_then(|t| t.user_namespaces)
+            == Some(true)
+        {
+            return Err("privileged sandboxes require the guest's initial user namespace".into());
+        }
+        validate_kubernetes_protected_path_conflicts(
+            &driver_config.containers.agent.volume_mounts,
+            openshell_core::container_paths::OCI_RUNTIME_MOUNT_ROOTS,
+        )?;
+    }
     let workspace = resolve_workspace(&driver_config, params)?;
     let mut root = serde_json::Map::new();
 
@@ -18201,89 +18229,59 @@ mod tests {
             })
         };
 
-        let valid: Pod = serde_json::from_value(base_pod_json()).unwrap();
-        KubernetesComputeDriver::validate_capability_free_workload_pod(
-            &valid,
-            owner_uid,
-            sandbox_id,
-            1000,
-            1000,
-            secret_name,
-            Some("kata-qemu"),
-        )
-        .expect("valid privileged Pod should pass");
+        let validate = |value| {
+            let pod: Pod = serde_json::from_value(value).unwrap();
+            KubernetesComputeDriver::validate_capability_free_workload_pod(
+                &pod,
+                owner_uid,
+                sandbox_id,
+                1000,
+                1000,
+                secret_name,
+                Some("kata-qemu"),
+            )
+        };
+        validate(base_pod_json()).expect("valid privileged Pod should pass");
 
-        // Wrong runtimeClassName fails.
+        for target in ["/sys/kernel/btf/vmlinux", "/dev", "/proc/sys"] {
+            let params = SandboxPodParams {
+                privileged: true,
+                privileged_runtime_class_name: "kata-qemu",
+                ..Default::default()
+            };
+            let spec = spec_with_pvc_mount(target, None);
+            assert!(
+                sandbox_to_k8s_spec(Some(&spec), &params)
+                    .unwrap_err()
+                    .contains(target)
+            );
+            let mut injected = base_pod_json();
+            injected["spec"]["containers"][0]["volumeMounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"name": "shadow", "mountPath": target}));
+            assert!(validate(injected).is_err());
+        }
+
         let mut wrong_rc = base_pod_json();
         wrong_rc["spec"]["runtimeClassName"] = serde_json::json!("runc");
-        let wrong_rc: Pod = serde_json::from_value(wrong_rc).unwrap();
-        assert!(
-            KubernetesComputeDriver::validate_capability_free_workload_pod(
-                &wrong_rc,
-                owner_uid,
-                sandbox_id,
-                1000,
-                1000,
-                secret_name,
-                Some("kata-qemu"),
-            )
-            .is_err()
-        );
+        assert!(validate(wrong_rc).is_err());
 
-        // Mutated agent command (dropping --privileged) fails.
         let mut bad_cmd = base_pod_json();
         bad_cmd["spec"]["containers"][0]["command"] = serde_json::json!(["/bin/sh"]);
-        let bad_cmd: Pod = serde_json::from_value(bad_cmd).unwrap();
-        assert!(
-            KubernetesComputeDriver::validate_capability_free_workload_pod(
-                &bad_cmd,
-                owner_uid,
-                sandbox_id,
-                1000,
-                1000,
-                secret_name,
-                Some("kata-qemu"),
-            )
-            .is_err()
-        );
+        assert!(validate(bad_cmd).is_err());
 
-        // Extra injected sidecar container fails.
         let mut sidecar = base_pod_json();
         sidecar["spec"]["containers"]
             .as_array_mut()
             .unwrap()
             .push(serde_json::json!({ "name": "sidecar", "image": "busybox" }));
-        let sidecar: Pod = serde_json::from_value(sidecar).unwrap();
-        assert!(
-            KubernetesComputeDriver::validate_capability_free_workload_pod(
-                &sidecar,
-                owner_uid,
-                sandbox_id,
-                1000,
-                1000,
-                secret_name,
-                Some("kata-qemu"),
-            )
-            .is_err()
-        );
+        assert!(validate(sidecar).is_err());
 
-        // Missing Unconfined seccompProfile fails.
         let mut bad_seccomp = base_pod_json();
         bad_seccomp["spec"]["containers"][0]["securityContext"]["seccompProfile"] =
             serde_json::json!({ "type": "RuntimeDefault" });
-        let bad_seccomp: Pod = serde_json::from_value(bad_seccomp).unwrap();
-        assert!(
-            KubernetesComputeDriver::validate_capability_free_workload_pod(
-                &bad_seccomp,
-                owner_uid,
-                sandbox_id,
-                1000,
-                1000,
-                secret_name,
-                Some("kata-qemu"),
-            )
-            .is_err()
-        );
+        assert!(validate(bad_seccomp).is_err());
     }
 
     include!("lifecycle_tests.rs");

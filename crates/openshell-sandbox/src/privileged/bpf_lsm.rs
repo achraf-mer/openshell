@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use aya::maps::{Array, HashMap as BpfHashMap, RingBuf};
-use aya::programs::{Lsm, lsm::LsmLink};
+use aya::programs::{BtfTracePoint, Lsm, links::FdLink};
 use aya::{Btf, Ebpf, Pod};
 use openshell_core::policy::{LandlockCompatibility, SandboxPolicy};
 use openshell_ocsf::{
@@ -31,7 +31,6 @@ const FS_RULE_DENY: u32 = 3;
 const EVT_EXEC: u32 = 1;
 const EVT_DENY_SEAL: u32 = 2;
 const EVT_DENY_FS: u32 = 3;
-const EVT_DENY_PROC: u32 = 4;
 const EVT_TASK_EXIT: u32 = 5;
 
 static BPF_OBJECT_BYTES: &[u8] =
@@ -65,9 +64,6 @@ unsafe impl Pod for SealConfig {}
 #[derive(Clone, Copy, Debug, Default)]
 struct PolicyConfig {
     fs_enabled: u32,
-    proc_enabled: u32,
-    proc_default_deny: u32,
-    _pad: u32,
 }
 
 // SAFETY: `PolicyConfig` is a plain C-layout struct matching `struct policy_config`.
@@ -93,6 +89,8 @@ struct TelemetryEvent {
     tgid: u32,
     ppid: u32,
     uid: u32,
+    euid: u32,
+    egid: u32,
     dev: u32,
     _pad: u32,
     ino: u64,
@@ -160,10 +158,123 @@ fn freeze_map_fd(fd: i32) -> io::Result<()> {
     }
 }
 
-/// Owns the loaded BPF LSM programs, links (held open by guest PID 1), and maps.
+fn install_mount_and_device_rules(ebpf: &mut Ebpf) -> anyhow::Result<()> {
+    let mut types: BpfHashMap<_, [u8; 16], u8> = BpfHashMap::try_from(
+        ebpf.map_mut("guest_fs")
+            .ok_or_else(|| anyhow::anyhow!("missing guest_fs map"))?,
+    )?;
+    for name in [
+        "tmpfs", "ramfs", "overlay", "proc", "sysfs", "devpts", "cgroup2", "mqueue",
+    ] {
+        let mut key = [0; 16];
+        key[..name.len()].copy_from_slice(name.as_bytes());
+        types.insert(key, 1, 0)?;
+    }
+    let mut devices: BpfHashMap<_, u32, u8> = BpfHashMap::try_from(
+        ebpf.map_mut("guest_devices")
+            .ok_or_else(|| anyhow::anyhow!("missing guest_devices map"))?,
+    )?;
+    for &(_, major, minor) in super::placement::BASIC_DEVICES {
+        devices.insert((major << 20) | minor, 1, 0)?;
+    }
+    devices.insert((5 << 20) | 2, 1, 0)?; // devpts ptmx
+    for dev in super::placement::gpu_device_numbers() {
+        devices.insert(dev, 1, 0)?;
+    }
+    Ok(())
+}
+
+// Socket options for broker-owned TCP and DNS sockets. Workload-local
+// sockets are outside this list and remain under guest administration.
+fn install_socket_options(ebpf: &mut Ebpf) -> anyhow::Result<()> {
+    let map = ebpf
+        .map_mut("socket_options")
+        .ok_or_else(|| anyhow::anyhow!("missing socket_options map"))?;
+    let mut options: BpfHashMap<_, u64, u8> = BpfHashMap::try_from(map)?;
+    for (level, names) in [
+        (
+            libc::SOL_SOCKET,
+            &[
+                libc::SO_TYPE,
+                libc::SO_DOMAIN,
+                libc::SO_PROTOCOL,
+                libc::SO_ERROR,
+                libc::SO_ACCEPTCONN,
+                libc::SO_REUSEADDR,
+                libc::SO_REUSEPORT,
+                libc::SO_KEEPALIVE,
+                libc::SO_BROADCAST,
+                libc::SO_LINGER,
+                libc::SO_OOBINLINE,
+                libc::SO_RCVBUF,
+                libc::SO_SNDBUF,
+                libc::SO_RCVLOWAT,
+                libc::SO_SNDLOWAT,
+                libc::SO_RCVTIMEO,
+                libc::SO_SNDTIMEO,
+                libc::SO_TIMESTAMP,
+                libc::SO_TIMESTAMPNS,
+                libc::SO_RXQ_OVFL,
+                libc::SO_COOKIE,
+                libc::SO_NETNS_COOKIE,
+            ][..],
+        ),
+        (
+            libc::IPPROTO_TCP,
+            &[
+                libc::TCP_NODELAY,
+                libc::TCP_CORK,
+                libc::TCP_KEEPIDLE,
+                libc::TCP_KEEPINTVL,
+                libc::TCP_KEEPCNT,
+                libc::TCP_USER_TIMEOUT,
+                libc::TCP_INFO,
+                libc::TCP_MAXSEG,
+                libc::TCP_QUICKACK,
+                libc::TCP_DEFER_ACCEPT,
+                libc::TCP_CONGESTION,
+            ][..],
+        ),
+        (
+            libc::IPPROTO_IP,
+            &[
+                libc::IP_TTL,
+                libc::IP_TOS,
+                libc::IP_PKTINFO,
+                libc::IP_RECVERR,
+                libc::IP_RECVTTL,
+                libc::IP_RECVTOS,
+                libc::IP_MTU,
+                libc::IP_MTU_DISCOVER,
+            ][..],
+        ),
+        (
+            libc::IPPROTO_IPV6,
+            &[
+                libc::IPV6_V6ONLY,
+                libc::IPV6_UNICAST_HOPS,
+                libc::IPV6_TCLASS,
+                libc::IPV6_RECVPKTINFO,
+                libc::IPV6_RECVERR,
+                libc::IPV6_RECVHOPLIMIT,
+                libc::IPV6_RECVTCLASS,
+                libc::IPV6_MTU,
+                libc::IPV6_MTU_DISCOVER,
+            ][..],
+        ),
+    ] {
+        for name in names {
+            let key = (u64::try_from(level)? << 32) | u64::try_from(*name)?;
+            options.insert(key, 1, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Owns the policy maps. The private bpffs mount retains the enforcement
+/// links even if the shim dies before guest PID 1 can reap the workload.
 pub struct BpfLsmHandle {
     ebpf: Ebpf,
-    _links: Vec<LsmLink>,
     tracked_fs_keys: Vec<InodeKey>,
     #[allow(dead_code, reason = "held open for inode pinning lifetime")]
     pinned_fs_fds: Vec<OwnedFd>,
@@ -189,6 +300,8 @@ const LSM_HOOKS: &[(&str, &str)] = &[
     ("openshell_lsm_sb_umount", "sb_umount"),
     ("openshell_lsm_locked_down", "locked_down"),
     ("openshell_lsm_file_open", "file_open"),
+    ("openshell_lsm_setsockopt", "socket_setsockopt"),
+    ("openshell_lsm_getsockopt", "socket_getsockopt"),
     ("openshell_lsm_file_ioctl", "file_ioctl"),
     ("openshell_lsm_inode_create", "inode_create"),
     ("openshell_lsm_inode_unlink", "inode_unlink"),
@@ -213,19 +326,41 @@ const LSM_HOOKS: &[(&str, &str)] = &[
     ("openshell_lsm_path_truncate", "path_truncate"),
     ("openshell_lsm_bprm_check", "bprm_check_security"),
     ("openshell_lsm_task_alloc", "task_alloc"),
-    ("openshell_lsm_task_free", "task_free"),
+    ("openshell_lsm_committed", "bprm_committed_creds"),
 ];
 
 impl BpfLsmHandle {
     /// Load, attach, arm, and freeze the boot-once BPF LSM program.
     pub fn load_and_seal(mut cfg: SealConfig) -> anyhow::Result<Self> {
-        let btf = Btf::from_sys_fs()
-            .map_err(|e| anyhow::anyhow!("read /sys/kernel/btf/vmlinux for BPF LSM: {e}"))?;
+        use std::io::Read as _;
+        let mut file = std::fs::File::open("/sys/kernel/btf/vmlinux")?;
+        if nix::sys::statfs::fstatfs(&file)?.filesystem_type() != nix::sys::statfs::SYSFS_MAGIC {
+            anyhow::bail!("kernel BTF must come from sysfs");
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let btf = Btf::parse(&bytes, aya::Endianness::default())?;
         let mut ebpf = aya::EbpfLoader::new()
+            .btf(Some(&btf))
             .allow_unsupported_maps()
             .load(BPF_OBJECT_BYTES)
             .map_err(|e| anyhow::anyhow!("load openshell BPF LSM object: {e}"))?;
 
+        for (name, tracepoint) in [
+            ("openshell_exec", "sched_process_exec"),
+            ("openshell_exit", "sched_process_exit"),
+        ] {
+            let program: &mut BtfTracePoint = ebpf
+                .program_mut(name)
+                .ok_or_else(|| anyhow::anyhow!("missing BPF program {name}"))?
+                .try_into()?;
+            program
+                .load(tracepoint, &btf)
+                .map_err(|e| anyhow::anyhow!("load {tracepoint}: {e}"))?;
+            program.attach()?;
+        }
+        install_socket_options(&mut ebpf)?;
+        install_mount_and_device_rules(&mut ebpf)?;
         let mut links = Vec::with_capacity(LSM_HOOKS.len());
         for &(prog_name, hook_name) in LSM_HOOKS {
             let program = ebpf
@@ -242,7 +377,7 @@ impl BpfLsmHandle {
             let link = lsm
                 .take_link(link_id)
                 .map_err(|e| anyhow::anyhow!("take BPF LSM link '{hook_name}': {e}"))?;
-            links.push(link);
+            links.push((hook_name, FdLink::from(link)));
         }
 
         // Measure our true root-PID-namespace TGID, parent TGID, and holder TGID
@@ -281,7 +416,9 @@ impl BpfLsmHandle {
         if kernel_holder_tgid != 0 {
             cfg.holder_tgid = kernel_holder_tgid;
         } else if kernel_tgid != std::process::id() {
-            cfg.holder_tgid = 0;
+            anyhow::bail!(
+                "BPF LSM failed to identify the workload holder in the guest PID namespace"
+            );
         }
         cfg.guest_parent_tgid = if kernel_tgid > 1 {
             guest_parent_tgid
@@ -299,12 +436,18 @@ impl BpfLsmHandle {
                 .set(0, cfg, 0)
                 .map_err(|e| anyhow::anyhow!("write seal_cfg BPF map: {e}"))?;
         }
-        for map_name in ["seal_cfg", "shim_id"] {
+        for map_name in [
+            "seal_cfg",
+            "shim_id",
+            "socket_options",
+            "guest_fs",
+            "guest_devices",
+        ] {
             let map = ebpf
                 .map(map_name)
                 .ok_or_else(|| anyhow::anyhow!("missing {map_name} BPF map"))?;
-            let aya::maps::Map::Array(data) = map else {
-                anyhow::bail!("{map_name} BPF map is not an array");
+            let (aya::maps::Map::Array(data) | aya::maps::Map::HashMap(data)) = map else {
+                anyhow::bail!("unexpected {map_name} map type");
             };
             let info = data
                 .info()
@@ -316,8 +459,21 @@ impl BpfLsmHandle {
                 .map_err(|e| anyhow::anyhow!("freeze {map_name} BPF map: {e}"))?;
         }
 
+        // The holder has already pivoted away from the private runtime mount.
+        // The pins live until the guest mount namespace is destroyed.
+        let pins = Path::new(super::RUNTIME_BASE_DIR).join("seal");
+        std::fs::create_dir(&pins)?;
+        super::placement::mount_fs(
+            "bpf",
+            &pins,
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            None,
+        )?;
+        for (name, link) in links {
+            link.pin(pins.join(name))?;
+        }
         tracing::info!(
-            hooks = links.len(),
+            hooks = LSM_HOOKS.len(),
             shim_tgid = cfg.shim_tgid,
             runtime_sb_dev = cfg.runtime_sb_dev,
             init_net_inum = cfg.init_net_inum,
@@ -327,7 +483,6 @@ impl BpfLsmHandle {
 
         Ok(Self {
             ebpf,
-            _links: links,
             tracked_fs_keys: Vec::new(),
             pinned_fs_fds: Vec::new(),
             system_mounts: Vec::new(),
@@ -381,7 +536,7 @@ impl BpfLsmHandle {
         Ok(())
     }
 
-    /// Populate or live-reload `filesystem_policy` rules in the BPF LSM maps
+    /// Populate startup `filesystem_policy` rules in the BPF LSM maps
     /// from `policy`. Like Landlock, a non-empty allowlist denies every path
     /// outside it.
     pub fn apply_policy(
@@ -411,6 +566,12 @@ impl BpfLsmHandle {
         let mut push_path = |path: &Path, verdict: u32| -> anyhow::Result<()> {
             match open_policy_path_in_root(workload_root, path, &rw_paths) {
                 Ok((fd, st_dev, st_ino, resolved)) => {
+                    if verdict == FS_RULE_RW && resolved == Path::new("/") {
+                        anyhow::bail!(
+                            "writable filesystem policy path resolves to root: {}",
+                            path.display()
+                        );
+                    }
                     listed.push((resolved, verdict));
                     let kdev = kernel_dev(st_dev);
                     entries.push((
@@ -499,8 +660,7 @@ impl BpfLsmHandle {
             }
         }
 
-        // Insert new entries first, then remove stale keys so live reloads never
-        // briefly drop an active rule.
+        // Start may resolve a different workdir than the initial attach.
         let new_keys: Vec<InodeKey> = entries.iter().map(|(k, _)| *k).collect();
         let stale: Vec<InodeKey> = self
             .tracked_fs_keys
@@ -537,16 +697,7 @@ impl BpfLsmHandle {
             let mut array: Array<_, PolicyConfig> = Array::try_from(map)
                 .map_err(|e| anyhow::anyhow!("open policy_cfg BPF map: {e}"))?;
             array
-                .set(
-                    0,
-                    PolicyConfig {
-                        fs_enabled,
-                        proc_enabled: 0,
-                        proc_default_deny: 0,
-                        _pad: 0,
-                    },
-                    0,
-                )
+                .set(0, PolicyConfig { fs_enabled }, 0)
                 .map_err(|e| anyhow::anyhow!("update policy_cfg BPF map: {e}"))?;
         }
 
@@ -601,7 +752,10 @@ fn emit_telemetry_ocsf(evt: &TelemetryEvent) {
         .position(|&b| b == 0)
         .unwrap_or(evt.comm.len());
     let comm = String::from_utf8_lossy(&evt.comm[..nul]).into_owned();
-    let proc_info = Process::new(&comm, i64::from(evt.tgid));
+    let mut proc_info = Process::new(&comm, i64::from(evt.tgid));
+    if evt.euid != u32::MAX && evt.egid != u32::MAX {
+        proc_info.user = Some(openshell_ocsf::User::workload(evt.euid, evt.egid, []));
+    }
     let actor = Process::new("openshell-sandbox", i64::from(std::process::id()));
 
     match evt.event_type {
@@ -652,12 +806,7 @@ fn emit_telemetry_ocsf(evt: &TelemetryEvent) {
                 .build();
             ocsf_emit!(finding);
         }
-        EVT_DENY_FS | EVT_DENY_PROC => {
-            let kind = if evt.event_type == EVT_DENY_FS {
-                "filesystem"
-            } else {
-                "process"
-            };
+        EVT_DENY_FS => {
             let event = ProcessActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Open)
                 .action(ActionId::Denied)
@@ -667,7 +816,7 @@ fn emit_telemetry_ocsf(evt: &TelemetryEvent) {
                 .process(proc_info)
                 .actor_process(actor)
                 .message(format!(
-                    "bpf-lsm {kind} policy denied rule={} pid={} uid={} comm={comm} dev={} ino={}",
+                    "bpf-lsm filesystem policy denied rule={} pid={} uid={} comm={comm} dev={} ino={}",
                     evt.reason, evt.tgid, evt.uid, evt.dev, evt.ino
                 ))
                 .build();

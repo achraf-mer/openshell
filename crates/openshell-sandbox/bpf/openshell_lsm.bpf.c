@@ -8,10 +8,8 @@
 //    the bpf() syscall itself against guest UID 0.
 // 2. Workload filesystem_policy: enforces Landlock-style allowlists across
 //    mounts, denies unlisted paths on the filesystems the workload started
-//    with, and blocks read-write remount / shadow bypasses, supporting live
-//    map reload from the sealed shim.
-// 3. Workload process rules & telemetry: checks bprm_check_security against
-//    process rules, tracks task lineage in BPF_MAP_TYPE_TASK_STORAGE, and
+//    with, and blocks read-write remount / shadow bypasses.
+// 3. Workload telemetry: tracks task lineage in BPF_MAP_TYPE_TASK_STORAGE, and
 //    streams kernel-sourced events over a BPF ringbuf.
 
 typedef unsigned char __u8;
@@ -50,6 +48,7 @@ typedef __u16 umode_t;
 #define SYSFS_MAGIC 0x62656572UL
 #define S_IFMT 0170000U
 #define S_IFDIR 0040000U
+#define S_IFCHR 0020000U
 #define S_IFBLK 0060000U
 #define S_IFSOCK 0140000U
 
@@ -98,7 +97,13 @@ struct nsproxy {
     struct net *net_ns;
 } __attribute__((preserve_access_index));
 
+struct cred {
+    struct { __u32 val; } euid;
+    struct { __u32 val; } egid;
+} __attribute__((preserve_access_index));
+
 struct task_struct {
+    const struct cred *cred;
     pid_t pid;
     pid_t tgid;
     struct task_struct *real_parent;
@@ -114,6 +119,7 @@ struct super_block {
 
 struct inode {
     umode_t i_mode;
+    dev_t i_rdev;
     unsigned int i_flags;
     struct super_block *i_sb;
     unsigned long i_ino;
@@ -171,6 +177,7 @@ struct linux_binprm {
 // BPF helpers (stable Linux UAPI helper IDs).
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static long (*bpf_probe_read_kernel)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)113;
+static long (*bpf_probe_read_kernel_str)(void *, __u32, const void *) = (void *)115;
 static __u64 (*bpf_get_current_pid_tgid)(void) = (void *)14;
 static __u64 (*bpf_get_current_uid_gid)(void) = (void *)15;
 static long (*bpf_get_current_comm)(void *buf, __u32 size_of_buf) = (void *)16;
@@ -201,12 +208,8 @@ struct seal_config {
     __u32 _pad;
 };
 
-// Live-reloadable policy flags updated only by the sealed shim.
 struct policy_config {
     __u32 fs_enabled;
-    __u32 proc_enabled;
-    __u32 proc_default_deny;
-    __u32 _pad;
 };
 
 struct inode_key {
@@ -224,16 +227,10 @@ struct inode_key {
 // Upper bound on dentries and mounts visited per policy lookup.
 #define FS_WALK_MAX 64
 
-// Process rule verdicts.
-#define PROC_RULE_ALLOW 1U
-#define PROC_RULE_DENY 2U
-
 // Task lineage stored in BPF_MAP_TYPE_TASK_STORAGE.
 struct task_lineage {
-    __u32 tgid;
     __u32 parent_tgid;
     __u32 flags;
-    __u32 _pad;
 };
 
 #define TASK_FLAG_SHIM 1U
@@ -244,7 +241,6 @@ struct task_lineage {
 #define EVT_EXEC 1U
 #define EVT_DENY_SEAL 2U
 #define EVT_DENY_FS 3U
-#define EVT_DENY_PROC 4U
 #define EVT_TASK_EXIT 5U
 
 // Seal denial sub-reasons.
@@ -267,6 +263,8 @@ struct telemetry_event {
     __u32 tgid;
     __u32 ppid;
     __u32 uid;
+    __u32 euid;
+    __u32 egid;
     __u32 dev;
     __u32 _pad;
     __u64 ino;
@@ -312,10 +310,24 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 1024);
-    __type(key, struct inode_key);
-    __type(value, __u32);
-} proc_rules SEC(".maps");
+    __uint(max_entries, 128);
+    __type(key, __u64);
+    __type(value, __u8);
+} socket_options SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, __u32);
+    __type(value, __u8);
+} guest_devices SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 16);
+    __type(key, char[16]);
+    __type(value, __u8);
+} guest_fs SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
@@ -365,15 +377,6 @@ static __always_inline int current_is_guest_init(const struct seal_config *cfg) 
 
 static __always_inline int current_is_shim_or_guest_init(const struct seal_config *cfg) {
     return current_is_shim(cfg) || current_is_guest_init(cfg);
-}
-
-static __always_inline int task_is_shim(const struct seal_config *cfg, struct task_struct *task) {
-    if (!cfg || !task) {
-        return 0;
-    }
-    pid_t tgid = 0;
-    CORE_READ(tgid, task, tgid);
-    return is_shim_tgid(cfg, (__u32)tgid);
 }
 
 static __always_inline int task_is_protected(const struct seal_config *cfg, struct task_struct *task) {
@@ -443,6 +446,15 @@ static __always_inline void emit_event(__u32 event_type, __u32 reason, __u32 dev
     evt->tgid = (__u32)(pid_tgid >> 32);
     evt->ppid = current_parent_tgid();
     evt->uid = (__u32)bpf_get_current_uid_gid();
+    const struct cred *cred = 0;
+    struct task_struct *task = bpf_get_current_task_btf();
+    __u32 euid = ~0U, egid = ~0U;
+    if (task && !CORE_READ(cred, task, cred) && cred) {
+        CORE_READ(euid, cred, euid.val);
+        CORE_READ(egid, cred, egid.val);
+    }
+    evt->euid = euid;
+    evt->egid = egid;
     evt->dev = dev;
     evt->_pad = 0;
     evt->ino = ino;
@@ -722,7 +734,7 @@ static __always_inline __u32 lookup_path_rule(
 
 // Shared prologue for filesystem checks. Returns 1 when the caller is exempt,
 // -EPERM on a seal violation, and 0 when workload filesystem policy applies.
-static __always_inline int check_fs_seal(struct dentry *dentry, int is_write, __u32 *dev, __u64 *ino) {
+static __always_inline int check_fs_seal(struct dentry *dentry, int is_write, int exec, __u32 *dev, __u64 *ino) {
     const struct seal_config *cfg = get_seal_cfg();
     if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
         return 1;
@@ -733,7 +745,7 @@ static __always_inline int check_fs_seal(struct dentry *dentry, int is_write, __
         return -EPERM;
     }
     const struct policy_config *pcfg = get_policy_cfg();
-    if (!pcfg || !pcfg->fs_enabled || current_is_launching()) {
+    if (!pcfg || !pcfg->fs_enabled || (!exec && current_is_launching())) {
         return 1;
     }
     return 0;
@@ -744,7 +756,7 @@ static __always_inline int check_fs_seal(struct dentry *dentry, int is_write, __
 static __always_inline int check_dentry_access(struct dentry *dentry, int is_write) {
     __u32 dev = 0;
     __u64 ino = 0;
-    int ret = check_fs_seal(dentry, is_write, &dev, &ino);
+    int ret = check_fs_seal(dentry, is_write, 0, &dev, &ino);
     if (ret != 0) {
         return ret < 0 ? ret : 0;
     }
@@ -757,13 +769,13 @@ static __always_inline int check_dentry_access(struct dentry *dentry, int is_wri
 }
 
 // Allowlist check for path-based hooks: anything not granted is denied.
-static __always_inline int check_path_access(struct vfsmount *mnt, struct dentry *dentry, int is_write) {
+static __always_inline int check_path_access(struct vfsmount *mnt, struct dentry *dentry, int is_write, int exec) {
     if (!dentry) {
         return 0;
     }
     __u32 dev = 0;
     __u64 ino = 0;
-    int ret = check_fs_seal(dentry, is_write, &dev, &ino);
+    int ret = check_fs_seal(dentry, is_write, exec, &dev, &ino);
     if (ret != 0) {
         return ret < 0 ? ret : 0;
     }
@@ -790,7 +802,7 @@ static __always_inline int check_dir_child(const struct path *dir, struct dentry
     }
     struct vfsmount *mnt = 0;
     CORE_READ(mnt, dir, mnt);
-    return check_path_access(mnt, dentry, 1);
+    return check_path_access(mnt, dentry, 1, 0);
 }
 
 // Mounting over a path needs write access to it. Propagation changes and
@@ -1078,6 +1090,18 @@ int openshell_lsm_locked_down(unsigned long long *ctx) {
 // Plane 2: Workload filesystem_policy & mount bypass prevention
 // ---------------------------------------------------------------------------
 
+// Restrict both mknod and open. Images can contain pre-existing nodes.
+// Kernel dev_t uses a 20-bit minor. Major 136 is the devpts slave range.
+static __always_inline int guest_device(umode_t mode, dev_t dev) {
+    if ((mode & S_IFMT) == S_IFBLK)
+        return 0;
+    if ((mode & S_IFMT) != S_IFCHR)
+        return 1;
+    if ((dev >> 20) == 136)
+        return 1;
+    return bpf_map_lookup_elem(&guest_devices, &dev) != 0;
+}
+
 SEC("lsm/file_open")
 int openshell_lsm_file_open(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[1]);
@@ -1095,7 +1119,10 @@ int openshell_lsm_file_open(unsigned long long *ctx) {
         if (inode) {
             umode_t mode = 0;
             CORE_READ(mode, inode, i_mode);
-            if ((mode & S_IFMT) == S_IFBLK) {
+            dev_t dev = 0;
+            if ((mode & S_IFMT) == S_IFCHR && CORE_READ(dev, inode, i_rdev))
+                return -EPERM;
+            if (!guest_device(mode, dev)) {
                 unsigned long ino = 0;
                 CORE_READ(ino, inode, i_ino);
                 emit_event(EVT_DENY_SEAL, SEAL_REASON_RUNTIME_FS, 0, (__u64)ino);
@@ -1112,7 +1139,49 @@ int openshell_lsm_file_open(unsigned long long *ctx) {
     struct vfsmount *mnt = 0;
     CORE_READ(dentry, file, f_path.dentry);
     CORE_READ(mnt, file, f_path.mnt);
-    return check_path_access(mnt, dentry, is_write);
+    return check_path_access(mnt, dentry, is_write, 0);
+}
+
+static __always_inline unsigned int socket_net_inum(struct socket *sock) {
+    struct sock *sk = 0;
+    struct net *net = 0;
+    unsigned int inum = 0;
+    if (!sock || CORE_READ(sk, sock, sk) || !sk ||
+        CORE_READ(net, sk, __sk_common.skc_net.net) || !net ||
+        CORE_READ(inum, net, ns.inum))
+        return 0;
+    return inum;
+}
+
+// ADDFD preserves sk_net. Never let a guest administrator use an injected
+// socket to change the shim's routing, firewall or interface configuration.
+static __always_inline int socket_option(unsigned long long *ctx) {
+    int ret = prior_verdict(ctx[3]);
+    if (ret)
+        return ret;
+    const struct seal_config *cfg = get_seal_cfg();
+    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg))
+        return 0;
+    unsigned int inum = socket_net_inum((struct socket *)ctx[0]);
+    if (!inum)
+        return -EPERM;
+    if (inum != cfg->init_net_inum)
+        return 0;
+    __u64 key = ((__u64)(__u32)ctx[1] << 32) | (__u32)ctx[2];
+    if (bpf_map_lookup_elem(&socket_options, &key))
+        return 0;
+    emit_event(EVT_DENY_SEAL, SEAL_REASON_INIT_NET, inum, key);
+    return -EPERM;
+}
+
+SEC("lsm/socket_setsockopt")
+int openshell_lsm_setsockopt(unsigned long long *ctx) {
+    return socket_option(ctx);
+}
+
+SEC("lsm/socket_getsockopt")
+int openshell_lsm_getsockopt(unsigned long long *ctx) {
+    return socket_option(ctx);
 }
 
 SEC("lsm/file_ioctl")
@@ -1139,27 +1208,13 @@ int openshell_lsm_file_ioctl(unsigned long long *ctx) {
     if ((mode & S_IFMT) != S_IFSOCK) {
         return 0;
     }
-    void *priv = 0;
-    CORE_READ(priv, file, private_data);
-    if (!priv) {
+    struct socket *sock = 0;
+    CORE_READ(sock, file, private_data);
+    unsigned int inum = socket_net_inum(sock);
+    if (!inum)
+        return -EPERM;
+    if (inum != cfg->init_net_inum)
         return 0;
-    }
-    struct socket *sock = (struct socket *)priv;
-    struct sock *sk = 0;
-    CORE_READ(sk, sock, sk);
-    if (!sk) {
-        return 0;
-    }
-    struct net *sk_net = 0;
-    CORE_READ(sk_net, sk, __sk_common.skc_net.net);
-    if (!sk_net) {
-        return 0;
-    }
-    unsigned int inum = 0;
-    CORE_READ(inum, sk_net, ns.inum);
-    if ((__u32)inum != cfg->init_net_inum) {
-        return 0;
-    }
     unsigned int cmd = (unsigned int)ctx[1];
     switch (cmd) {
         case FIONREAD:
@@ -1180,24 +1235,20 @@ int openshell_lsm_file_ioctl(unsigned long long *ctx) {
     }
 }
 
+// The last context slot follows the hook's arguments and carries the prior verdict.
+static __always_inline int check_inode_mutation(unsigned long long *ctx, unsigned long long prior) {
+    int ret = prior_verdict(prior);
+    return ret ? ret : check_dentry_access((struct dentry *)ctx[1], 1);
+}
+
 SEC("lsm/inode_create")
 int openshell_lsm_inode_create(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
-        return ret;
-    }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_mutation(ctx, ctx[3]);
 }
 
 SEC("lsm/inode_unlink")
 int openshell_lsm_inode_unlink(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
-        return ret;
-    }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_mutation(ctx, ctx[2]);
 }
 
 SEC("lsm/inode_rename")
@@ -1217,32 +1268,17 @@ int openshell_lsm_inode_rename(unsigned long long *ctx) {
 
 SEC("lsm/inode_setattr")
 int openshell_lsm_inode_setattr(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
-        return ret;
-    }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_mutation(ctx, ctx[3]);
 }
 
 SEC("lsm/inode_setxattr")
 int openshell_lsm_inode_setxattr(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[6]);
-    if (ret != 0) {
-        return ret;
-    }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_mutation(ctx, ctx[6]);
 }
 
 SEC("lsm/inode_removexattr")
 int openshell_lsm_inode_removexattr(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
-        return ret;
-    }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_mutation(ctx, ctx[3]);
 }
 
 SEC("lsm/inode_link")
@@ -1262,32 +1298,17 @@ int openshell_lsm_inode_link(unsigned long long *ctx) {
 
 SEC("lsm/inode_mkdir")
 int openshell_lsm_inode_mkdir(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
-        return ret;
-    }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_mutation(ctx, ctx[3]);
 }
 
 SEC("lsm/inode_rmdir")
 int openshell_lsm_inode_rmdir(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
-        return ret;
-    }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_mutation(ctx, ctx[2]);
 }
 
 SEC("lsm/inode_symlink")
 int openshell_lsm_inode_symlink(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
-        return ret;
-    }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_mutation(ctx, ctx[3]);
 }
 
 SEC("lsm/inode_mknod")
@@ -1301,7 +1322,9 @@ int openshell_lsm_inode_mknod(unsigned long long *ctx) {
         return 0;
     }
     umode_t mode = (umode_t)ctx[2];
-    if ((mode & S_IFMT) == S_IFBLK) {
+    // Overlayfs uses character device 0:0 for whiteouts.
+    if (!guest_device(mode, (dev_t)ctx[3]) &&
+        !((mode & S_IFMT) == S_IFCHR && ctx[3] == 0)) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_RUNTIME_FS, 0, (__u64)mode);
         return -EPERM;
     }
@@ -1335,58 +1358,60 @@ int openshell_lsm_move_mount(unsigned long long *ctx) {
     return check_mount_target((const struct path *)ctx[1], MS_MOVE);
 }
 
+// Check the kernel copy of the filesystem name before get_tree can acquire
+// a device or reuse a superblock. Bind/move and remount have no new type.
+static __always_inline int workload_filesystem(const char *type) {
+    char name[16] = {};
+    long n = bpf_probe_read_kernel_str(name, sizeof(name), type);
+    return n > 0 && n < sizeof(name) && bpf_map_lookup_elem(&guest_fs, &name);
+}
+
 SEC("lsm/sb_mount")
 int openshell_lsm_sb_mount(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[5]);
     if (ret != 0) {
         return ret;
     }
-    return check_mount_target((const struct path *)ctx[1], (unsigned long)ctx[3]);
+    const struct seal_config *cfg = get_seal_cfg();
+    unsigned long flags = (unsigned long)ctx[3];
+    if (cfg && cfg->active && !current_is_shim_or_guest_init(cfg) &&
+        !(flags & (MS_REMOUNT | MS_BIND | MS_MOVE | MS_SHARED | MS_PRIVATE |
+                   MS_SLAVE | MS_UNBINDABLE)) &&
+        !workload_filesystem((const char *)ctx[2])) {
+        emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, 0, 0);
+        return -EPERM;
+    }
+    return check_mount_target((const struct path *)ctx[1], flags);
+}
+
+static __always_inline int check_path_mutation(unsigned long long *ctx, unsigned long long prior) {
+    int ret = prior_verdict(prior);
+    return ret ? ret : check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]);
 }
 
 SEC("lsm/path_mknod")
 int openshell_lsm_path_mknod(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[4]);
-    if (ret != 0) {
-        return ret;
-    }
-    return check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]);
+    return check_path_mutation(ctx, ctx[4]);
 }
 
 SEC("lsm/path_mkdir")
 int openshell_lsm_path_mkdir(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
-        return ret;
-    }
-    return check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]);
+    return check_path_mutation(ctx, ctx[3]);
 }
 
 SEC("lsm/path_rmdir")
 int openshell_lsm_path_rmdir(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
-        return ret;
-    }
-    return check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]);
+    return check_path_mutation(ctx, ctx[2]);
 }
 
 SEC("lsm/path_unlink")
 int openshell_lsm_path_unlink(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
-        return ret;
-    }
-    return check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]);
+    return check_path_mutation(ctx, ctx[2]);
 }
 
 SEC("lsm/path_symlink")
 int openshell_lsm_path_symlink(unsigned long long *ctx) {
-    int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
-        return ret;
-    }
-    return check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]);
+    return check_path_mutation(ctx, ctx[3]);
 }
 
 SEC("lsm/path_link")
@@ -1430,7 +1455,7 @@ int openshell_lsm_path_truncate(unsigned long long *ctx) {
     struct dentry *dentry = 0;
     CORE_READ(mnt, path, mnt);
     CORE_READ(dentry, path, dentry);
-    return check_path_access(mnt, dentry, 1);
+    return check_path_access(mnt, dentry, 1, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1482,40 +1507,22 @@ int openshell_lsm_bprm_check(unsigned long long *ctx) {
         return -EACCES;
     }
 
-    const struct policy_config *pcfg = get_policy_cfg();
-    if (pcfg && pcfg->proc_enabled && inode) {
-        struct inode_key key = { .dev = dev, ._pad = 0, .ino = ino };
-        __u32 *rule = bpf_map_lookup_elem(&proc_rules, &key);
-        if (rule) {
-            if (*rule == PROC_RULE_DENY) {
-                emit_event(EVT_DENY_PROC, PROC_RULE_DENY, dev, ino);
-                return -EACCES;
-            }
-        } else if (pcfg->proc_default_deny) {
-            emit_event(EVT_DENY_PROC, PROC_RULE_DENY, dev, ino);
-            return -EACCES;
-        }
-    }
+    // The launcher opened the executable before entering the workload.
+    // Enforce policy for every interpreter while protecting the child from
+    // ptrace until the kernel commits the new credentials.
+    struct vfsmount *exec_mnt = 0;
+    CORE_READ(exec_mnt, file, f_path.mnt);
+    return check_path_access(exec_mnt, dentry, 0, 1);
+}
 
-    // Clear the fork-to-exec launch protection flag now that pre_exec has
-    // finished entering workload namespaces, installing seccomp, and dropping caps.
+SEC("lsm/bprm_committed_creds")
+int openshell_lsm_committed(unsigned long long *ctx) {
     struct task_struct *cur = bpf_get_current_task_btf();
     if (cur) {
         struct task_lineage *meta = bpf_task_storage_get(&task_meta, cur, 0, 0);
-        if (meta && (meta->flags & TASK_FLAG_SHIM_LAUNCHING)) {
+        if (meta)
             meta->flags &= ~TASK_FLAG_SHIM_LAUNCHING;
-        }
     }
-
-    // The binary was opened while the launch exemption still applied.
-    struct vfsmount *exec_mnt = 0;
-    CORE_READ(exec_mnt, file, f_path.mnt);
-    ret = check_path_access(exec_mnt, dentry, 0);
-    if (ret != 0) {
-        return ret;
-    }
-
-    emit_event(EVT_EXEC, 0, dev, ino);
     return 0;
 }
 
@@ -1542,13 +1549,10 @@ int openshell_lsm_task_alloc(unsigned long long *ctx) {
         BPF_LOCAL_STORAGE_GET_F_CREATE
     );
     if (meta) {
-        pid_t child_tgid = 0;
-        CORE_READ(child_tgid, child, tgid);
-        meta->tgid = (__u32)child_tgid;
         meta->parent_tgid = parent_tgid;
         // Only same-process threads of the shim inherit TASK_FLAG_SHIM.
         // Forked children of the shim get TASK_FLAG_SHIM_LAUNCHING during the
-        // pre_exec window until bprm_check_security clears it.
+        // pre_exec window until bprm_committed_creds clears it.
         if (is_shim_tgid(cfg, parent_tgid)) {
             if (clone_flags & CLONE_THREAD) {
                 meta->flags = TASK_FLAG_SHIM;
@@ -1558,32 +1562,45 @@ int openshell_lsm_task_alloc(unsigned long long *ctx) {
         } else {
             meta->flags = TASK_FLAG_WORKLOAD;
         }
-        meta->_pad = 0;
     }
     return 0;
 }
 
-SEC("lsm/task_free")
-int openshell_lsm_task_free(unsigned long long *ctx) {
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active) {
+// Both tracepoints execute in the subject task. task_free can run much
+// later in an unrelated RCU worker, and bprm_check can precede a failed exec.
+static __always_inline int workload_event(void) {
+    struct task_struct *task = bpf_get_current_task_btf();
+    if (!task)
         return 0;
-    }
-    struct task_struct *task = (struct task_struct *)ctx[0];
-    if (!task || task_is_shim(cfg, task)) {
-        return 0;
-    }
     struct task_lineage *meta = bpf_task_storage_get(&task_meta, task, 0, 0);
-    if (!meta || meta->flags != TASK_FLAG_WORKLOAD) {
+    return meta && meta->flags == TASK_FLAG_WORKLOAD;
+}
+
+SEC("tp_btf/sched_process_exec")
+int openshell_exec(unsigned long long *ctx) {
+    if (!workload_event())
         return 0;
+    struct linux_binprm *bprm = (struct linux_binprm *)ctx[2];
+    struct file *file = 0;
+    struct inode *inode = 0;
+    struct super_block *sb = 0;
+    unsigned long ino = 0;
+    dev_t dev = 0;
+    if (bprm && !CORE_READ(file, bprm, file) && file &&
+        !CORE_READ(inode, file, f_inode) && inode) {
+        CORE_READ(ino, inode, i_ino);
+        if (!CORE_READ(sb, inode, i_sb) && sb)
+            CORE_READ(dev, sb, s_dev);
     }
-    pid_t pid = 0;
-    pid_t tgid = 0;
-    CORE_READ(pid, task, pid);
-    CORE_READ(tgid, task, tgid);
-    if (pid == tgid) {
-        emit_event(EVT_TASK_EXIT, 0, 0, (__u64)tgid);
-    }
+    emit_event(EVT_EXEC, 0, dev, ino);
+    return 0;
+}
+
+SEC("tp_btf/sched_process_exit")
+int openshell_exit(unsigned long long *ctx) {
+    __u64 ids = bpf_get_current_pid_tgid();
+    if ((__u32)ids == (__u32)(ids >> 32) && workload_event())
+        emit_event(EVT_TASK_EXIT, 0, 0, 0);
     return 0;
 }
 

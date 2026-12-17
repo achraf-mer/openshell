@@ -172,9 +172,13 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
     }
 
     let privileged = std::env::var("OPENSHELL_VM_PRIVILEGED").as_deref() == Ok("1");
-    if privileged {
-        wipe_privileged_overlay_upper(Path::new("/overlay/upper"))?;
-    }
+    let boot_root = if privileged {
+        let config = Path::new("/overlay/config");
+        prepare_privileged_overlay(Path::new("/overlay/upper"), config)?;
+        config
+    } else {
+        Path::new("/newroot")
+    };
 
     // Overlayfs takes the root's owner and mode from upper, which the host
     // creates under the gateway's umask. Normalize before mounting overlayfs.
@@ -255,7 +259,7 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
     }
 
     run_openshell_init_dropins(root, Path::new("/overlay/config"), log)?;
-    mount_virtiofs_shares(root, log)?;
+    mount_virtiofs_shares(root, &boot_root.join(".openshell/mounts.manifest"), log)?;
 
     if let Ok(sandbox_id) = std::env::var("OPENSHELL_SANDBOX_ID")
         && !sandbox_id.is_empty()
@@ -265,7 +269,10 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
 
     log.log("starting OpenShell VM sandbox");
     let bootstrap_guest = env_or_default("OPENSHELL_VM_SANDBOX_BOOTSTRAP", DEFAULT_BOOTSTRAP_PATH);
-    let bootstrap_in_root = root_path(root, &bootstrap_guest);
+    if privileged && Path::new(&bootstrap_guest).parent() != Some(Path::new("/.openshell/state")) {
+        return Err("invalid privileged bootstrap path".into());
+    }
+    let bootstrap_in_root = root_path(boot_root, &bootstrap_guest);
     if !bootstrap_in_root.is_file() {
         return Err("sandbox bootstrap is missing".to_string());
     }
@@ -332,8 +339,11 @@ fn prepare_privileged_launch(
     {
         let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
         let src = entry.path();
-        if !src.is_file() {
-            continue;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            return Err(format!(
+                "unexpected privileged state entry {}",
+                src.display()
+            ));
         }
         let dst = bootstrap_dir.join(entry.file_name());
         fs::copy(&src, &dst)
@@ -396,7 +406,7 @@ fn prepare_capability_free_launch(
     {
         let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
         let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
             continue;
         }
         chown_path(&path, uid, gid).map_err(|e| format!("chown {}: {e}", path.display()))?;
@@ -512,16 +522,15 @@ fn reap_until_child_exits(sandbox_pid: libc::pid_t) -> i32 {
                 continue;
             }
             if err.raw_os_error() == Some(libc::ECHILD) {
-                return 0;
+                return 1;
             }
         }
     }
 }
 
 fn shutdown_and_reboot(log: &Logger, exit_code: i32) -> ! {
-    // In privileged mode, the BPF LSM seal drops as soon as the shim exits.
-    // Skip the graceful SIGTERM grace period and SIGKILL immediately so
-    // workload processes never get an unsealed window.
+    // Enforcement stays pinned through teardown. End guest-root tasks before
+    // flushing the overlay instead of granting them a shutdown grace period.
     let privileged = std::env::var("OPENSHELL_VM_PRIVILEGED").as_deref() == Ok("1");
     if !privileged {
         // Signal any remaining guest processes, wait briefly, then SIGKILL stragglers.
@@ -646,11 +655,37 @@ fn remove_path_entry(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn wipe_privileged_overlay_upper(upper: &Path) -> Result<(), String> {
+// The driver replaces the manifest and bootstrap files on every launch.
+// Move them out before mounting overlayfs, so image entries cannot merge
+// into trusted state and the workload never sees the driver's directory.
+fn prepare_privileged_overlay(upper: &Path, config: &Path) -> Result<(), String> {
+    let staging = upper.join(".openshell");
+    for dir in [&staging, &staging.join("state")] {
+        if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            return Err(format!(
+                "missing or unsafe boot directory {}",
+                dir.display()
+            ));
+        }
+    }
+    let manifest = staging.join("mounts.manifest");
+    if !fs::symlink_metadata(&manifest).is_ok_and(|meta| meta.is_file() && meta.nlink() == 1) {
+        return Err("missing or unsafe privileged mount manifest".into());
+    }
+    fs::create_dir_all(config).map_err(|e| e.to_string())?;
+    let inputs = config.join(".openshell");
+    if fs::symlink_metadata(&inputs).is_ok() {
+        remove_path_entry(&inputs)?;
+    }
+    fs::rename(&staging, &inputs).map_err(|e| format!("isolate VM boot inputs: {e}"))?;
+
     for entry in fs::read_dir(upper).map_err(|e| format!("read {}: {e}", upper.display()))? {
         let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
         let name = entry.file_name();
-        if name == "sandbox" || name == ".openshell" {
+        if name == "sandbox" {
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                return Err("privileged workspace must be a directory".into());
+            }
             continue;
         }
         remove_path_entry(&entry.path())?;
@@ -1210,9 +1245,8 @@ fn prepare_virtiofs_target(
     Ok(path)
 }
 
-fn mount_virtiofs_shares(root: &Path, log: &Logger) -> Result<(), String> {
-    let manifest = root.join(".openshell/mounts.manifest");
-    let content = match fs::read_to_string(&manifest) {
+fn mount_virtiofs_shares(root: &Path, manifest: &Path, log: &Logger) -> Result<(), String> {
+    let content = match fs::read_to_string(manifest) {
         Ok(c) if !c.trim().is_empty() => c,
         _ => return Ok(()),
     };
@@ -1544,7 +1578,7 @@ export OPENSHELL_MSG=\"hello \\\"world\\\" \\$1 \\\\path\\nline2\"
     }
 
     #[test]
-    fn wipe_privileged_overlay_upper_preserves_sandbox_and_openshell() {
+    fn privileged_overlay_keeps_workspace_and_isolates_boot_inputs() {
         let upper = tempfile::tempdir().unwrap();
         fs::create_dir_all(upper.path().join("sandbox")).unwrap();
         fs::create_dir_all(upper.path().join(".openshell/state")).unwrap();
@@ -1561,9 +1595,16 @@ export OPENSHELL_MSG=\"hello \\\"world\\\" \\$1 \\\\path\\nline2\"
         fs::write(upper.path().join("etc/shadow"), b"mutated").unwrap();
         fs::write(upper.path().join(".hidden"), b"tmp").unwrap();
 
-        wipe_privileged_overlay_upper(upper.path()).unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let manifest = upper.path().join(".openshell/mounts.manifest");
+        std::os::unix::fs::symlink("/etc/passwd", &manifest).unwrap();
+        assert!(prepare_privileged_overlay(upper.path(), config.path()).is_err());
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, b"").unwrap();
+        prepare_privileged_overlay(upper.path(), config.path()).unwrap();
         assert!(upper.path().join("sandbox").is_dir());
-        assert!(upper.path().join(".openshell/state").is_dir());
+        assert!(!upper.path().join(".openshell").exists());
+        assert!(config.path().join(".openshell/state").is_dir());
         assert!(!upper.path().join("opt").exists());
         assert!(!upper.path().join("etc").exists());
         assert!(!upper.path().join(".hidden").exists());

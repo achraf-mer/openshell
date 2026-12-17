@@ -132,6 +132,7 @@ impl PrivilegedSandboxAuditEvidence {
             && self.init_net_isolated
             && self.vsock_blocked
             && self.network_mediation
+            && self.standing_freeze
             && self.seccomp_addfd_send
             && !self.landlock_applied;
         if complete {
@@ -210,6 +211,10 @@ mod tests {
         kata_evidence.validate(profile).unwrap();
 
         // Missing seal, policy enforcement, vsock block, or dumpable must fail.
+        let mut no_freezer = valid_evidence();
+        no_freezer.standing_freeze = false;
+        assert!(no_freezer.validate(profile).is_err());
+
         let mut unsealed = valid_evidence();
         unsealed.bpf_lsm_sealed = false;
         assert!(unsealed.validate(profile).is_err());

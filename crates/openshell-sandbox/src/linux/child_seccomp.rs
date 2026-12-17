@@ -59,37 +59,17 @@ impl ChildHardeningProgram {
     pub fn install(&mut self) -> io::Result<()> {
         mark_inherited_descriptors_close_on_exec()?;
         set_no_new_privileges()?;
-        let len = u16::try_from(self.instructions.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "child seccomp filter is too large",
-            )
-        })?;
-        let mut program = libc::sock_fprog {
-            len,
-            filter: self.instructions.as_mut_ptr(),
-        };
-        // SAFETY: `program` references the prebuilt cBPF instruction vector
-        // for the complete syscall. No TSYNC flag is used.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                SECCOMP_SET_MODE_FILTER,
-                0,
-                std::ptr::addr_of_mut!(program),
-            )
-        };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        self.install_filter()
     }
 
     /// Install this filter on the calling thread without setting
     /// `PR_SET_NO_NEW_PRIVS` (requires `CAP_SYS_ADMIN` in the caller).
     pub fn install_privileged(&mut self) -> io::Result<()> {
         mark_inherited_descriptors_close_on_exec()?;
+        self.install_filter()
+    }
+
+    fn install_filter(&mut self) -> io::Result<()> {
         let len = u16::try_from(self.instructions.len()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -179,9 +159,8 @@ pub fn prepare(sandbox_tgid: u32) -> io::Result<ChildHardeningProgram> {
 /// workloads.
 ///
 /// The boot-once BPF LSM protects the shim, runtime mounts, freezer cgroup,
-/// `bpf()`, and `AF_VSOCK`/`init_net`. This child filter closes only the
-/// seccomp-level network mediation bypasses: `io_uring` (async socket connect
-/// outside `seccomp_notify`) and nested `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
+/// `bpf()`, and `AF_VSOCK`/`init_net`. This filter denies `io_uring`, nested
+/// notification listeners, and filesystem contexts that bypass `sb_mount`.
 /// Ordinary seccomp filters (used by Chrome and `bwrap`), namespaces, mounts,
 /// `ptrace`/`strace`/`gdb`, and `clone3` stay allowed.
 pub fn prepare_privileged() -> io::Result<ChildHardeningProgram> {
@@ -204,6 +183,16 @@ pub fn prepare_privileged() -> io::Result<ChildHardeningProgram> {
         libc::SYS_io_uring_register,
     ] {
         append_unconditional_deny(&mut instructions, syscall)?;
+    }
+    // fsopen/fspick create filesystem contexts without traversing sb_mount.
+    // Return ENOSYS so mount utilities fall back to the checked mount(2) path.
+    for syscall in [
+        libc::SYS_fsopen,
+        libc::SYS_fspick,
+        libc::SYS_fsconfig,
+        libc::SYS_fsmount,
+    ] {
+        append_unconditional_errno(&mut instructions, syscall, libc::ENOSYS)?;
     }
     // Block nested seccomp user-notification listeners while keeping ordinary
     // seccomp filters (used by Chrome and bubblewrap) allowed.
@@ -556,6 +545,33 @@ mod tests {
             prepare(0).err().expect("zero TGID must fail").kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn privileged_filter_requires_the_mount_api_checked_by_the_lsm() {
+        // Seccomp is per-thread. Use a short-lived thread so the test runner
+        // keeps its original filter and descriptor flags.
+        std::thread::spawn(|| {
+            let mut filter = prepare_privileged().unwrap();
+            set_no_new_privileges().unwrap();
+            filter.install_filter().unwrap();
+            for syscall in [
+                libc::SYS_fsopen,
+                libc::SYS_fspick,
+                libc::SYS_fsconfig,
+                libc::SYS_fsmount,
+            ] {
+                // SAFETY: all pointer arguments are null and fd arguments invalid.
+                let rc = unsafe { libc::syscall(syscall, 0, 0, 0, 0, 0) };
+                assert_eq!(rc, -1);
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENOSYS)
+                );
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
