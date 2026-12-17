@@ -97,7 +97,9 @@ Without this contract, OpenShell continues to reject projected ServiceAccount
 tokens in workload Pods. With it, the driver validates the admitted Pod before
 releasing its scheduling gate. The token and private proxy mounts cannot appear
 in the workload or other containers. The workload keeps a distinct numeric
-identity. See [Trusted sidecar admission](/how-it-works/gateways/configuration#trusted-sidecar-admission)
+identity. The proxy must be a regular container or a restartable init sidecar
+with `restartPolicy: Always`; an ordinary init proxy cannot provide mesh
+connectivity after initialization. See [Trusted sidecar admission](/how-it-works/gateways/configuration#trusted-sidecar-admission)
 for the configuration fields.
 
 ### Keep OpenShell DNS in control
@@ -264,12 +266,74 @@ kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
   port-forward service/openshell 28091:8080
 ```
 
-In another terminal, configure the CLI's `sidecar-lab` gateway profile and its
-client TLS bundle using the base setup's
+### Verify an authenticated release with the CLI
+
+Use your existing authenticated CLI gateway profile, including OIDC profiles.
+If you use the port-forward above, register its `https://localhost:28091` endpoint
+with the same issuer and audience as your release; see
+[OIDC user authentication](/kubernetes/access-control#oidc-user-authentication).
+Preserve the release's authentication and TLS settings.
+
+The CLI smoke check uses an explicit Python image and a verification-only policy;
+it does not change the installation's default workload image:
+
+```shell
+export OPENSHELL_GATEWAY=your-authenticated-profile
+openshell --gateway "$OPENSHELL_GATEWAY" status
+openshell --gateway "$OPENSHELL_GATEWAY" sandbox create --name mesh-check \
+  --from python:3.12-alpine \
+  --policy examples/istio-sidecar/verification-policy.yaml \
+  --detach -- python3 -c 'import time; time.sleep(3600)'
+openshell --gateway "$OPENSHELL_GATEWAY" sandbox exec mesh-check -- python3 -c '
+import errno, socket, urllib.request
+with urllib.request.urlopen("http://upstream.openshell.svc.cluster.local:8080/supervised", timeout=5) as response:
+    assert response.status == 200
+    assert response.read() == b"ISTIO_UPSTREAM_OK"
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=3)
+except OSError as error:
+    assert error.errno in (errno.EACCES, errno.EPERM), error
+else:
+    raise AssertionError("direct external connection bypassed the supervisor")
+print("SUPERVISED_HTTP_OK; DIRECT_EXTERNAL_DENIED")
+'
+openshell --gateway "$OPENSHELL_GATEWAY" sandbox delete mesh-check
+```
+
+Confirm the workload and supervisor have injected proxies and private token
+mounts as described above. This smoke check verifies authenticated CLI access,
+allowed HTTP, and denied direct external access. Use the suite below for the
+full proxy-bypass and restart checks.
+
+### Run the full suite on a disposable gateway
+
+Testkit supports plaintext and mTLS profiles; it rejects registered OIDC profiles
+before connecting. Prepare a separate disposable cluster/gateway from the base
+Kubernetes setup for this suite. Use mTLS transport with a test-only configuration
+that permits unauthenticated user RPCs:
+
+```yaml
+server:
+  disableTls: false
+  auth:
+    allowUnauthenticatedUsers: true
+  tls:
+    enableMtls: true
+    clientCaSecretName: openshell-server-client-ca
+```
+
+Keep the OIDC issuer configuration absent from that test release. Do not reuse
+the OIDC release's values or change its authentication for this test. Restrict
+the disposable gateway listener to the test operator and keep client certificates
+private; the test configuration allows user RPCs without an OIDC token behind
+the mTLS transport. Apply the sidecar configuration and verification fixtures to
+that test cluster as described above.
+
+Register a separate `sidecar-lab` CLI profile for the disposable gateway with
+`mtls` authentication and its client TLS bundle using the base setup's
 [client bundle instructions](/kubernetes/setup#install-the-tls-client-bundle).
-Use namespace `openshell` for certificate extraction and endpoint
-`https://localhost:28091`. Keep private client material outside the checkout.
-Complete the gateway's configured user authentication as well.
+Use namespace `openshell` for certificate extraction and the test gateway's
+forwarded endpoint `https://localhost:28091`.
 
 Run the opt-in testkit suite with that profile reachable:
 
@@ -306,6 +370,26 @@ Delete only the verification resources when finished examining them:
 kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" delete \
   -f examples/istio-sidecar/verification.yaml
 ```
+
+## Roll back the sidecar configuration
+
+1. Stop the sidecar-enabled sandboxes and preserve any workload data you need.
+2. Upgrade the gateway using reviewed base and authentication/TLS values without
+   `trusted_sidecar`. Remove the mesh injection metadata and Istiod hostname
+   aliases from any reusable templates you manage.
+3. Recreate affected sandboxes from the unmeshed templates. Restarting existing
+   Sandbox resources is insufficient: their stored templates retain injected
+   labels, annotations, and hostname aliases after the gateway option is removed.
+4. After no OpenShell Pods depend on the mesh control plane, remove the example's
+   operator-managed bootstrap allowance:
+
+```shell
+kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
+  delete networkpolicy istiod-bootstrap
+```
+
+Keep the driver-owned workload fence and supervisor policies in place. Removing
+`trusted_sidecar` does not remove the operator-managed allowance automatically.
 
 ## Understand ambient-mode requirements
 

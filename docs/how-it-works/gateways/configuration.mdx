@@ -2006,7 +2006,10 @@ pools, user namespaces, or the optional app listener.
 
 The driver applies the configured metadata and hostname aliases to workload
 templates and dedicated supervisor Pods. Before releasing the workload scheduling
-gate, it validates the admitted sidecar and token against the contract.
+gate, it validates the admitted sidecar and token against the contract. The
+approved proxy must run in `spec.containers` or as a restartable init sidecar
+with `restartPolicy: Always`. Ordinary init containers may provide credential-free
+validation helpers, but cannot serve as the approved proxy.
 
 | Field | Requirement |
 | --- | --- |
