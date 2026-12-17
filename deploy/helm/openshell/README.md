@@ -1030,7 +1030,7 @@ for peer identity policies, multi-node registrations, and authorization.
 | service.annotations | object | `{}` | Annotations for the gateway Service, such as cloud load balancer settings. |
 | service.appProtocol | string | `"grpc"` | appProtocol on the gateway and per-replica Service gRPC ports. Gateway API implementations read it to pick the backend protocol. Envoy Gateway accepts `grpc`. Traefik needs `kubernetes.io/h2c` when the pod serves plaintext (server.disableTls=true) and `https` when the pod serves TLS. Set to "" to omit the field. |
 | service.healthPort | int | `8081` | Gateway health service port. |
-| service.loadBalancerClass | string | `""` | Load balancer implementation (spec.loadBalancerClass). Requires service.type=LoadBalancer; immutable once set. |
+| service.loadBalancerClass | string | `""` | Load balancer implementation (spec.loadBalancerClass). Requires service.type=LoadBalancer. Immutable while the Service remains a LoadBalancer, including an unset class; choose at creation or when converting another Service type. |
 | service.loadBalancerSourceRanges | list | `[]` | Client CIDR ranges for the load balancer. Requires service.type=LoadBalancer. Enforcement depends on the controller and does not restrict allocated node ports. |
 | service.metricsPort | int | `9090` | Gateway metrics service port (1-65535). Disable the endpoint with metrics.enabled, not port 0 or false. |
 | service.port | int | `8080` | Gateway gRPC/HTTP listener port. The Service exposes this port unless service.servicePort is set. |

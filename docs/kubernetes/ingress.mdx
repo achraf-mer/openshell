@@ -301,7 +301,10 @@ pkiInitJob:
 ```
 
 The class and annotation above target the AWS Load Balancer Controller. Use
-settings supported by your cluster's controller.
+settings supported by your cluster's controller. For an existing LoadBalancer,
+retain its current class, including an unset class, when preparing this values
+file. Choose a class when creating the Service or converting another Service
+type to LoadBalancer.
 
 ```shell
 helm upgrade --install openshell \
@@ -320,9 +323,12 @@ Set the port before creating sandboxes: changing it requires recreating existing
 sandboxes to update their callback endpoint.
 
 `service.loadBalancerClass` and `service.loadBalancerSourceRanges` require
-`service.type: LoadBalancer`. Kubernetes does not allow changing the class once
-set. Source-range enforcement depends on the load balancer controller and does
-not restrict the node ports Kubernetes allocates for a LoadBalancer Service.
+`service.type: LoadBalancer`. While the Service remains a LoadBalancer,
+Kubernetes does not allow changing its class, including adding a class to an
+existing classless LoadBalancer. To use a different class, plan a Service
+migration that may replace the load balancer and change its external address.
+Source-range enforcement depends on the load balancer controller and does not
+restrict the node ports Kubernetes allocates for a LoadBalancer Service.
 
 The load balancer also publishes the metrics port when `metrics.enabled` is
 `true`. Metrics are plaintext and unauthenticated by default; this example
@@ -335,7 +341,23 @@ install; changing them later does not reissue existing built-in certificates.
 For managed server certificates, use
 [cert-manager](/kubernetes/managing-certificates).
 After the Service receives an external address, point `gateway.example.com` at
-it and [register the HTTPS endpoint](#register-over-https) with the CLI.
+it. The values above use the chart's default mTLS user authentication. Install
+the [TLS client bundle](/kubernetes/setup#install-the-tls-client-bundle) under the
+`k8s` CLI profile as shown there, then register the external endpoint with the
+same profile name:
+
+```shell
+OPENSHELL_LOCAL_TLS_DIR="$HOME/.config/openshell/gateways/k8s/mtls" \
+  openshell gateway add https://gateway.example.com --local --name k8s
+openshell --gateway k8s sandbox list
+```
+
+`OPENSHELL_LOCAL_TLS_DIR` pins certificate discovery to this profile so a
+package-managed local gateway's bundle does not replace the Kubernetes bundle.
+`--local` selects certificate-based CLI registration; the endpoint remains the
+load balancer address. For OIDC, configure the gateway issuer and audience as
+shown in [Access Control](/kubernetes/access-control#oidc-user-authentication),
+trust the gateway's server CA, and register the CLI with matching OIDC settings.
 
 This publishes the control-plane endpoint. Sandbox application ingress is
 configured separately; see [Route Sandbox Service Traffic](#route-sandbox-service-traffic)

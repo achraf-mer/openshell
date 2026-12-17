@@ -332,7 +332,7 @@ service:
   servicePort: null
   # -- Annotations for the gateway Service, such as cloud load balancer settings.
   annotations: {}
-  # -- Load balancer implementation (spec.loadBalancerClass). Requires service.type=LoadBalancer; immutable once set.
+  # -- Load balancer implementation (spec.loadBalancerClass). Requires service.type=LoadBalancer. Immutable while the Service remains a LoadBalancer, including an unset class; choose at creation or when converting another Service type.
   loadBalancerClass: ""
   # -- Client CIDR ranges for the load balancer. Requires service.type=LoadBalancer. Enforcement depends on the controller and does not restrict allocated node ports.
   loadBalancerSourceRanges: []
