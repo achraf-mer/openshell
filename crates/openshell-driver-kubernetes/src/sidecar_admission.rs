@@ -395,7 +395,15 @@ impl TrustedSidecarConfig {
             .copied()
             .filter(|container| container["name"] == self.name)
             .collect();
-        if proxies.len() != 1 {
+        if proxies.len() != 1
+            || spec["initContainers"].as_array().is_some_and(|init| {
+                init.iter().any(|container| {
+                    container["name"] == self.name && container["restartPolicy"] != "Always"
+                })
+            })
+        {
+            // A regular init container exits before the native container starts.
+            // Only Kubernetes restartable init sidecars run alongside it.
             return false;
         }
         let proxy = proxies[0];
@@ -778,10 +786,63 @@ mod tests {
             .unwrap()
             .push(pod()["spec"]["volumes"][0].clone());
         admitted["spec"]["initContainers"] = json!([pod()["spec"]["containers"][1]]);
+        admitted["spec"]["initContainers"][0]["restartPolicy"] = json!("Always");
         (
             serde_json::from_value(expected).unwrap(),
             serde_json::from_value(admitted).unwrap(),
         )
+    }
+
+    #[test]
+    fn trusted_proxy_must_run_alongside_workload_and_supervisor() {
+        let contract = contract();
+        let (expected, admitted) = supervisor_fixture();
+        for supervisor in [false, true] {
+            let mut base = if supervisor {
+                serde_json::to_value(&admitted).unwrap()
+            } else {
+                pod()
+            };
+            let proxy = if supervisor {
+                base["spec"]["initContainers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(0)
+            } else {
+                base["spec"]["containers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            };
+            for (field, restart, allowed) in [
+                ("containers", None, true),
+                ("initContainers", Some("Always"), true),
+                ("initContainers", None, false),
+                ("initContainers", Some("OnFailure"), false),
+            ] {
+                let mut changed = base.clone();
+                let mut proxy = proxy.clone();
+                proxy.as_object_mut().unwrap().remove("restartPolicy");
+                if let Some(restart) = restart {
+                    proxy["restartPolicy"] = json!(restart);
+                }
+                if changed["spec"][field].is_null() {
+                    changed["spec"][field] = json!([]);
+                }
+                changed["spec"][field].as_array_mut().unwrap().push(proxy);
+                let admitted: Pod = serde_json::from_value(changed).unwrap();
+                let permitted = if supervisor {
+                    contract.permits_supervisor(&admitted, &expected)
+                } else {
+                    contract.permits(&admitted)
+                };
+                assert_eq!(
+                    permitted, allowed,
+                    "supervisor={supervisor}, placement={field}, restart={restart:?}"
+                );
+            }
+        }
     }
 
     #[test]

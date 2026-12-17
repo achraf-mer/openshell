@@ -10669,7 +10669,7 @@ mod tests {
     #[tokio::test]
     async fn trusted_sidecar_supervisor_admission_fails_before_bootstrap_staging_or_gate_release() {
         use http_body_util::BodyExt as _;
-        for mode in 0..3 {
+        for mode in 0..5 {
             let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
             let recorded = calls.clone();
             let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
@@ -10689,10 +10689,26 @@ mod tests {
                             "name":"proxy-token","projected":{"sources":[{"serviceAccountToken":{"audience":"mesh-ca","path":"token","expirationSeconds":3600}}]}
                         }));
                         admitted["spec"]["initContainers"] = serde_json::json!([{
-                            "name":"mesh-proxy","image":"trusted/proxy",
+                            "name":"mesh-proxy","image":"trusted/proxy","restartPolicy":"Always",
                             "securityContext":{"runAsUser":1337,"runAsGroup":1337,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},
                             "volumeMounts":[{"name":"proxy-token","mountPath":"/var/run/mesh"}]
                         }]);
+                        if mode == 3 {
+                            admitted["spec"]["initContainers"][0]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("restartPolicy");
+                        } else if mode == 4 {
+                            let mut proxy = admitted["spec"]["initContainers"]
+                                .as_array_mut()
+                                .unwrap()
+                                .remove(0);
+                            proxy.as_object_mut().unwrap().remove("restartPolicy");
+                            admitted["spec"]["containers"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(proxy);
+                        }
                         // API defaulting omits empty literal EnvVar values.
                         for env in admitted["spec"]["containers"][0]["env"]
                             .as_array_mut()
@@ -10738,7 +10754,7 @@ mod tests {
                     false,
                 )
                 .await;
-            if mode == 2 {
+            if mode == 2 || mode == 4 {
                 assert_eq!(result.unwrap(), "admitted-supervisor");
             } else {
                 assert!(
