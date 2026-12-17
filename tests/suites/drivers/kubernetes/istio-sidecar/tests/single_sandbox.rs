@@ -41,11 +41,11 @@ async fn pods(cluster: &Cluster, sandbox: &testkit::Sandbox) -> Result<(Pod, Pod
     Ok((find("workload")?, find("supervisor")?))
 }
 
-fn verify_proxy_only_token(pod: &Pod) {
+fn verify_proxy_only_token(pod: &Pod, supervisor: bool) {
     let spec = pod.spec.as_ref().expect("Pod spec");
     assert_eq!(spec.automount_service_account_token, Some(false));
     assert_ne!(spec.share_process_namespace, Some(true));
-    let tokens: Vec<_> = spec
+    let mut tokens: Vec<_> = spec
         .volumes
         .iter()
         .flatten()
@@ -60,7 +60,14 @@ fn verify_proxy_only_token(pod: &Pod) {
         })
         .map(|volume| volume.name.as_str())
         .collect();
-    assert_eq!(tokens, ["istio-token"]);
+    tokens.sort_unstable();
+    let expected = if supervisor {
+        vec!["istio-token", "sa-token"]
+    } else {
+        vec!["istio-token"]
+    };
+    assert_eq!(tokens, expected);
+    assert_ne!(spec.host_users, Some(false));
     let mut token_mounts = Vec::new();
     for container in spec
         .containers
@@ -68,10 +75,33 @@ fn verify_proxy_only_token(pod: &Pod) {
         .chain(spec.init_containers.iter().flatten())
     {
         for mount in container.volume_mounts.iter().flatten() {
-            if tokens.contains(&mount.name.as_str()) {
+            if mount.name == "istio-token" {
                 token_mounts.push(container.name.as_str());
             }
+            if supervisor && matches!(mount.name.as_str(), "sa-token" | "bootstrap") {
+                assert_eq!(
+                    container.name, "supervisor",
+                    "native supervisor credentials shared with injection"
+                );
+            }
         }
+        let security = container
+            .security_context
+            .as_ref()
+            .expect("container security context");
+        assert_ne!(security.privileged, Some(true));
+        assert_eq!(security.allow_privilege_escalation, Some(false));
+        let capabilities = security
+            .capabilities
+            .as_ref()
+            .expect("dropped capabilities");
+        assert!(capabilities.add.as_ref().is_none_or(Vec::is_empty));
+        assert!(
+            capabilities
+                .drop
+                .as_ref()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == "ALL"))
+        );
         assert_ne!(
             container.name, "istio-init",
             "this fixture must use Istio CNI"
@@ -147,7 +177,38 @@ async fn single_sandbox_sidecar_preserves_supervisor_boundary(cx: &mut Context) 
             )
             .expect("write Pod evidence");
         }
-        verify_proxy_only_token(&workload);
+        verify_proxy_only_token(&workload, false);
+        verify_proxy_only_token(&supervisor, true);
+        if generation == 1 {
+            assert_eq!(
+                workload
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("example.test/retained"))
+                    .map(String::as_str),
+                Some("true")
+            );
+            assert_eq!(
+                workload
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("sidecar.istio.io/inject"))
+                    .map(String::as_str),
+                Some("true")
+            );
+            let value = serde_json::to_value(&workload).expect("workload JSON");
+            let ip = testkit::required_env("OPENSHELL_TEST_ISTIOD_IP", "Istiod service IP")?;
+            assert!(
+                value["spec"]["hostAliases"]
+                    .as_array()
+                    .is_some_and(|aliases| aliases.iter().any(|alias| alias["ip"] == ip
+                        && alias["hostnames"].as_array().is_some_and(|names| names
+                            .iter()
+                            .any(|name| name == "istiod.istio-system.svc"))))
+            );
+        }
         let marker = format!("BYPASS-{}-{generation}", cx.run_id());
         let config = json!({
             "marker": marker, "upstream_host": upstream,
@@ -199,6 +260,29 @@ print('DIRECT_INGRESS_DENIED')"#
         assert!(outside.contains("DIRECT_INGRESS_DENIED"));
         if generation == 0 {
             sandbox.stop().await?;
+            // Simulate a stored workload template created before sidecar opt-in.
+            let owner = workload
+                .metadata
+                .owner_references
+                .as_ref()
+                .and_then(|owners| owners.iter().find(|owner| owner.kind == "Sandbox"))
+                .expect("sandbox owner");
+            let patch = json!({"spec":{"podTemplate":{
+                "metadata":{"labels":{"sidecar.istio.io/inject":null,"example.test/retained":"true"},
+                    "annotations":{"sidecar.istio.io/inject":null,"proxy.istio.io/config":null}},
+                "spec":{"hostAliases":null}
+            }}}).to_string();
+            kubectl(&[
+                "patch",
+                "sandboxes.agents.x-k8s.io",
+                &owner.name,
+                "-n",
+                namespace,
+                "--type=merge",
+                "-p",
+                &patch,
+            ])
+            .await?;
             sandbox.start().await?;
             sandbox.wait_ready().await?;
         } else {

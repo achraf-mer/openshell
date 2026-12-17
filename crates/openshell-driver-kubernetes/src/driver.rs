@@ -2457,7 +2457,23 @@ impl KubernetesComputeDriver {
         }))
     }
 
+    fn validate_sidecar_user_namespaces(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
+        let requested = sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+            .and_then(|template| template.user_namespaces)
+            .unwrap_or(self.config.enable_user_namespaces);
+        if self.config.trusted_sidecar.is_some() && requested {
+            return Err(tonic::Status::invalid_argument(
+                "trusted_sidecar does not support Kubernetes user namespaces",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn validate_sandbox_create(&self, sandbox: &Sandbox) -> Result<(), tonic::Status> {
+        self.validate_sidecar_user_namespaces(sandbox)?;
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
@@ -2501,6 +2517,7 @@ impl KubernetesComputeDriver {
         &self,
         sandbox: &Sandbox,
     ) -> Result<crate::resource_admission::Identities, tonic::Status> {
+        self.validate_sidecar_user_namespaces(sandbox)?;
         openshell_core::resource_admission::check_sandbox_driver_config(
             self.config.allow_driver_config,
             sandbox,
@@ -2556,6 +2573,13 @@ impl KubernetesComputeDriver {
     }
 
     async fn admit_stored_resources(&self, object: &DynamicObject) -> Result<(), tonic::Status> {
+        if self.config.trusted_sidecar.is_some()
+            && object.data["spec"]["podTemplate"]["spec"]["hostUsers"] == false
+        {
+            return Err(tonic::Status::failed_precondition(
+                "trusted_sidecar does not support stored Kubernetes user namespaces",
+            ));
+        }
         validate_stored_kubernetes_pvc_mounts(&object.data["spec"]["podTemplate"]["spec"])
             .map_err(tonic::Status::failed_precondition)?;
         // Re-gate caller image-pull Secrets first, before any early return: a
@@ -3893,6 +3917,11 @@ impl KubernetesComputeDriver {
             }
             Err(error) => return Err(KubernetesDriverError::from_kube(error)),
         };
+        if let Some(contract) = &self.config.trusted_sidecar
+            && !contract.permits_supervisor(&stored, &pod)
+        {
+            return Err(KubernetesDriverError::Precondition("admitted supervisor Pod changed the trusted sidecar or supervisor credential isolation".into()));
+        }
         stored
             .metadata
             .uid
@@ -5117,6 +5146,9 @@ impl KubernetesComputeDriver {
                         &image_pull_secrets,
                         affinity.clone(),
                     );
+                    if let Some(contract) = &self.config.trusted_sidecar {
+                        contract.mutate_restart_template(&object.data["spec"]["podTemplate"], &mut running_patch["spec"]["podTemplate"]);
+                    }
                     // A claimed warm Pod used a physical pair ID. A subsequent
                     // cold generation uses the logical Sandbox's new fences.
                     running_patch["spec"]["podTemplate"]["metadata"]["labels"][BOUNDARY_PAIR_LABEL] =
@@ -10540,6 +10572,137 @@ mod tests {
                 openshell_core::sandbox_env::GATEWAY_NAME,
                 "prod-west".to_string()
             )]
+        );
+    }
+
+    fn trusted_sidecar_test_config() -> KubernetesComputeConfig {
+        KubernetesComputeConfig {
+            grpc_endpoint: "http://gateway:8080".into(),
+            trusted_sidecar: Some(
+                serde_json::from_value(serde_json::json!({
+                    "name":"mesh-proxy","image":"trusted/proxy","uid":1337,"gid":1337,
+                    "token_volume":"proxy-token","token_audience":"mesh-ca","token_path":"token",
+                    "token_mount_path":"/var/run/mesh","max_token_expiration_seconds":3600,
+                    "allowed_volumes":["proxy-token"],"pod_labels":{"mesh.example/inject":"true"},
+                    "host_aliases":{"ca.mesh.svc":"10.0.0.10"}
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_sidecar_rejects_requested_and_stored_user_namespaces_before_kubernetes_io() {
+        let driver = KubernetesComputeDriver::new_for_test(trusted_sidecar_test_config());
+        let mut sandbox = Sandbox {
+            workspace: "default".into(),
+            name: "mesh".into(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    user_namespaces: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            driver
+                .validate_sandbox_create(&sandbox)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("user namespaces")
+        );
+        assert!(
+            driver
+                .admit_requested_resources(&sandbox)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("user namespaces")
+        );
+        sandbox
+            .spec
+            .as_mut()
+            .unwrap()
+            .template
+            .as_mut()
+            .unwrap()
+            .user_namespaces = Some(false);
+        driver.validate_sandbox_create(&sandbox).await.unwrap();
+        let stored: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion":"agents.x-k8s.io/v1beta1","kind":"Sandbox","metadata":{"name":"old"},
+            "spec":{"podTemplate":{"spec":{"hostUsers":false}}}
+        }))
+        .unwrap();
+        assert!(
+            driver
+                .admit_stored_resources(&stored)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("stored Kubernetes user namespaces")
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_sidecar_supervisor_admission_fails_before_bootstrap_staging_or_gate_release() {
+        use http_body_util::BodyExt as _;
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let recorded = recorded.clone();
+            async move {
+                assert_eq!(request.method(), http::Method::POST);
+                assert_eq!(request.uri().path(), "/api/v1/namespaces/openshell/pods");
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(request.uri().path().to_owned());
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let mut admitted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                admitted["metadata"]["uid"] = serde_json::json!("admitted-supervisor");
+                // Simulate an injector failing to supply the required proxy.
+                Ok::<_, std::convert::Infallible>(kube_test_response(
+                    http::StatusCode::CREATED,
+                    admitted,
+                ))
+            }
+        });
+        let mut driver = KubernetesComputeDriver::new_for_test(trusted_sidecar_test_config());
+        driver.client = Client::new(service, "openshell");
+        let owner = OwnerReference {
+            api_version: "agents.x-k8s.io/v1beta1".into(),
+            kind: "Sandbox".into(),
+            name: "mesh".into(),
+            uid: "owner".into(),
+            controller: Some(true),
+            block_owner_deletion: Some(true),
+        };
+        let error = driver
+            .create_sandbox_runtime_supervisor(
+                "openshell",
+                &SandboxRuntimeNames::new("mesh"),
+                "mesh",
+                "mesh",
+                owner,
+                10001,
+                10001,
+                "{}",
+                "info",
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error,KubernetesDriverError::Precondition(message) if message.contains("credential isolation"))
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["/api/v1/namespaces/openshell/pods"]
         );
     }
 

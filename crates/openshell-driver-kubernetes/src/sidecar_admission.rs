@@ -120,11 +120,25 @@ impl TrustedSidecarConfig {
             }
         }
         if !self.host_aliases.is_empty() {
-            let aliases = pod["spec"]["hostAliases"]
+            let mut aliases = pod["spec"]["hostAliases"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let mut aliases = aliases;
+            // Replace administrator-owned hostnames without duplicating aliases
+            // on restart or discarding unrelated caller hostnames.
+            for alias in &mut aliases {
+                if let Some(hosts) = alias["hostnames"].as_array_mut() {
+                    hosts.retain(|host| {
+                        host.as_str()
+                            .is_some_and(|host| !self.host_aliases.contains_key(host))
+                    });
+                }
+            }
+            aliases.retain(|alias| {
+                alias["hostnames"]
+                    .as_array()
+                    .is_some_and(|hosts| !hosts.is_empty())
+            });
             aliases.extend(
                 self.host_aliases
                     .iter()
@@ -132,6 +146,150 @@ impl TrustedSidecarConfig {
             );
             pod["spec"]["hostAliases"] = json!(aliases);
         }
+    }
+
+    pub(crate) fn mutate_restart_template(&self, original: &Value, patch: &mut Value) {
+        if !self.host_aliases.is_empty() {
+            patch["spec"]["hostAliases"] = original["spec"]["hostAliases"]
+                .as_array()
+                .map_or_else(|| json!([]), |aliases| json!(aliases));
+        }
+        self.mutate_template(patch);
+    }
+
+    /// Compare the admitted supervisor with its driver-rendered credential
+    /// layout, then validate the injected proxy independently of the native token.
+    pub(crate) fn permits_supervisor(&self, admitted: &Pod, expected: &Pod) -> bool {
+        let (Ok(mut actual), Ok(expected)) = (
+            serde_json::to_value(admitted),
+            serde_json::to_value(expected),
+        ) else {
+            return false;
+        };
+        let Some(expected_volumes) = expected["spec"]["volumes"].as_array() else {
+            return false;
+        };
+        let Some(actual_volumes) = actual["spec"]["volumes"].as_array() else {
+            return false;
+        };
+        let native_names: Vec<_> = expected_volumes
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        if self
+            .allowed_volumes
+            .iter()
+            .any(|name| native_names.contains(&name.as_str()))
+        {
+            return false;
+        }
+        let native_secrets: Vec<_> = expected_volumes
+            .iter()
+            .filter_map(|v| v["secret"]["secretName"].as_str())
+            .collect();
+        if !expected_volumes.iter().all(|expected| {
+            actual_volumes
+                .iter()
+                .find(|v| v["name"] == expected["name"])
+                .is_some_and(|v| contains_expected(v, expected))
+        }) {
+            return false;
+        }
+        if !actual_volumes.iter().all(|volume| {
+            native_names.contains(&volume["name"].as_str().unwrap_or_default())
+                || (self
+                    .allowed_volumes
+                    .iter()
+                    .any(|name| volume["name"] == *name)
+                    && volume.get("hostPath").is_none()
+                    && volume.get("csi").is_none()
+                    && !references_secrets(volume, &native_secrets))
+        }) {
+            return false;
+        }
+        if !contains_expected(
+            &actual["spec"]["securityContext"],
+            &expected["spec"]["securityContext"],
+        ) || actual["spec"]["serviceAccountName"] != expected["spec"]["serviceAccountName"]
+            || !contains_expected(
+                &actual["metadata"]["labels"],
+                &expected["metadata"]["labels"],
+            )
+            || !contains_expected(
+                &actual["metadata"]["ownerReferences"],
+                &expected["metadata"]["ownerReferences"],
+            )
+            || !actual["spec"]["schedulingGates"]
+                .as_array()
+                .is_some_and(|gates| {
+                    gates
+                        .iter()
+                        .any(|gate| gate["name"] == "openshell.ai/bootstrap")
+                })
+        {
+            return false;
+        }
+        let Some(native) = expected["spec"]["containers"]
+            .as_array()
+            .and_then(|containers| containers.first())
+        else {
+            return false;
+        };
+        let containers: Vec<_> = ["containers", "initContainers"]
+            .into_iter()
+            .flat_map(|field| actual["spec"][field].as_array().into_iter().flatten())
+            .collect();
+        if containers
+            .iter()
+            .filter(|container| container["name"] == native["name"])
+            .count()
+            != 1
+        {
+            return false;
+        }
+        for container in containers {
+            if container["name"] == native["name"] {
+                // Mesh admission may rewrite health probes. Execution, identity,
+                // environment, and credential mounts remain driver-owned.
+                for field in [
+                    "image",
+                    "command",
+                    "args",
+                    "env",
+                    "securityContext",
+                    "volumeMounts",
+                    "volumeDevices",
+                ] {
+                    if !contains_expected(&container[field], &native[field]) {
+                        return false;
+                    }
+                }
+            } else if ["volumeMounts", "volumeDevices"].into_iter().any(|field| {
+                container[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|mount| native_names.contains(&mount["name"].as_str().unwrap_or_default()))
+            }) || references_secrets(container, &native_secrets)
+                || container["securityContext"]["runAsUser"]
+                    == native["securityContext"]["runAsUser"]
+                || container["securityContext"]["runAsGroup"]
+                    == native["securityContext"]["runAsGroup"]
+            {
+                return false;
+            }
+        }
+        // Only the unchanged native supervisor projections are exempt from the
+        // proxy-only token count enforced by the common admission contract.
+        actual["spec"]["volumes"]
+            .as_array_mut()
+            .expect("volumes")
+            .retain(|volume| {
+                !expected_volumes.iter().any(|native| {
+                    native["name"] == volume["name"] && native.get("projected").is_some()
+                })
+            });
+        self.permits_value(&actual)
     }
 
     pub(crate) fn mutate_pod(&self, pod: &mut Pod) {
@@ -150,6 +308,10 @@ impl TrustedSidecarConfig {
     fn permits_value(&self, pod: &Value) -> bool {
         let spec = &pod["spec"];
         if spec["automountServiceAccountToken"] != false
+            || spec["hostUsers"] == false
+            || spec["hostNetwork"] == true
+            || spec["hostPID"] == true
+            || spec["hostIPC"] == true
             || spec["shareProcessNamespace"].as_bool() == Some(true)
             || spec["ephemeralContainers"]
                 .as_array()
@@ -201,6 +363,12 @@ impl TrustedSidecarConfig {
             .into_iter()
             .flat_map(|field| spec[field].as_array().into_iter().flatten())
             .collect();
+        if !containers
+            .iter()
+            .all(|container| capability_free(container, &spec["securityContext"]))
+        {
+            return false;
+        }
         let proxies: Vec<_> = containers
             .iter()
             .copied()
@@ -267,6 +435,59 @@ impl TrustedSidecarConfig {
     }
 }
 
+fn capability_free(container: &Value, pod_identity: &Value) -> bool {
+    let security = &container["securityContext"];
+    let non_root = security
+        .get("runAsNonRoot")
+        .unwrap_or_else(|| &pod_identity["runAsNonRoot"]);
+    security["privileged"] != true
+        && security["allowPrivilegeEscalation"] == false
+        && non_root == true
+        && security["runAsUser"] != 0
+        && security["runAsGroup"] != 0
+        && security["procMount"] != "Unmasked"
+        && security["seccompProfile"]["type"] != "Unconfined"
+        && security["capabilities"]["drop"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "ALL"))
+        && security["capabilities"]["add"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+}
+
+fn contains_expected(actual: &Value, expected: &Value) -> bool {
+    match expected {
+        Value::Object(fields) => fields
+            .iter()
+            .all(|(key, value)| contains_expected(&actual[key], value)),
+        Value::Array(items) => actual.as_array().is_some_and(|actual| {
+            actual.len() == items.len()
+                && actual
+                    .iter()
+                    .zip(items)
+                    .all(|(a, e)| contains_expected(a, e))
+        }),
+        _ => actual == expected,
+    }
+}
+
+fn references_secrets(value: &Value, protected: &[&str]) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            ((key == "secretName"
+                || key == "secretKeyRef"
+                || key == "secretRef"
+                || key == "secret")
+                && protected
+                    .iter()
+                    .any(|name| value == *name || value["name"] == *name))
+                || references_secrets(value, protected)
+        }),
+        Value::Array(items) => items.iter().any(|item| references_secrets(item, protected)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,7 +508,7 @@ mod tests {
             "volumes":[{"name":"proxy-token","projected":{"sources":[{"serviceAccountToken":{
                 "audience":"mesh-ca","path":"token","expirationSeconds":3600
             }}]}}],
-            "containers":[{"name":"agent"},{"name":"example-proxy","image":"registry.example/proxy@sha256:1234",
+            "containers":[{"name":"agent","securityContext":{"runAsUser":10001,"runAsGroup":10001,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}},{"name":"example-proxy","image":"registry.example/proxy@sha256:1234",
                 "securityContext":{"runAsUser":1337,"runAsGroup":1337,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},
                 "volumeMounts":[{"name":"proxy-token","mountPath":"/var/run/mesh"}]}]
         }})
@@ -361,7 +582,7 @@ mod tests {
             .unwrap()
             .push(json!({
                 "name":"mesh-validation", "image":contract.image,
-                "securityContext":{"runAsUser":contract.uid,"runAsGroup":contract.gid}
+                "securityContext":{"runAsUser":contract.uid,"runAsGroup":contract.gid,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}
             }));
         assert!(contract.permits_value(&native));
         native["spec"]["initContainers"].as_array_mut().unwrap().push(json!({
@@ -424,5 +645,137 @@ mod tests {
         assert_eq!(pod["metadata"]["labels"]["existing"], "value");
         assert_eq!(pod["metadata"]["labels"]["mesh.example/inject"], "true");
         assert_eq!(pod["spec"]["hostAliases"][0]["ip"], "10.0.0.10");
+    }
+    #[test]
+    fn all_injected_containers_must_be_capability_free() {
+        let contract = contract();
+        for field in ["containers", "initContainers"] {
+            let mut admitted = pod();
+            let helper = json!({"name":"validation","image":contract.image,"securityContext":{
+                "runAsUser":1337,"runAsGroup":1337,"runAsNonRoot":true,
+                "allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}
+            }});
+            if admitted["spec"][field].is_null() {
+                admitted["spec"][field] = json!([]);
+            }
+            admitted["spec"][field].as_array_mut().unwrap().push(helper);
+            assert!(contract.permits_value(&admitted));
+            let index = admitted["spec"][field].as_array().unwrap().len() - 1;
+            for (key, value) in [
+                ("privileged", json!(true)),
+                ("allowPrivilegeEscalation", json!(true)),
+                ("capabilities", json!({"drop":["ALL"],"add":["NET_ADMIN"]})),
+                ("capabilities", json!({"add":["NET_RAW"]})),
+                ("runAsUser", json!(0)),
+                ("procMount", json!("Unmasked")),
+                ("seccompProfile", json!({"type":"Unconfined"})),
+            ] {
+                let mut altered = admitted.clone();
+                altered["spec"][field][index]["securityContext"][key] = value;
+                assert!(
+                    !contract.permits_value(&altered),
+                    "accepted {field} helper with {key}"
+                );
+            }
+        }
+        let mut userns = pod();
+        userns["spec"]["hostUsers"] = json!(false);
+        assert!(!contract.permits_value(&userns));
+    }
+
+    #[test]
+    fn restart_injects_current_settings_without_losing_caller_metadata_or_aliases() {
+        let mut contract = contract();
+        contract
+            .pod_annotations
+            .insert("mesh.example/config".into(), "current".into());
+        let original = json!({"metadata":{"labels":{"caller":"retained"}},"spec":{"hostAliases":[
+            {"ip":"10.0.0.11","hostnames":["caller.example","ca.mesh.svc"]}
+        ]}});
+        let mut patch = json!({"spec":{"volumes":[{"name":"new-bootstrap"}]}});
+        contract.mutate_restart_template(&original, &mut patch);
+        assert_eq!(patch["metadata"]["labels"]["mesh.example/inject"], "true");
+        assert!(
+            patch["metadata"]["labels"].get("caller").is_none(),
+            "merge patch must not delete unrelated labels"
+        );
+        assert_eq!(
+            patch["metadata"]["annotations"]["mesh.example/config"],
+            "current"
+        );
+        assert_eq!(patch["spec"]["volumes"][0]["name"], "new-bootstrap");
+        assert_eq!(
+            patch["spec"]["hostAliases"][0]["hostnames"],
+            json!(["caller.example"])
+        );
+        assert_eq!(patch["spec"]["hostAliases"][1]["ip"], "10.0.0.10");
+        let once = patch.clone();
+        contract.mutate_template(&mut patch);
+        assert_eq!(patch, once);
+    }
+
+    fn supervisor_fixture() -> (Pod, Pod) {
+        let native = pod()["spec"]["containers"][0].clone();
+        let mut expected = json!({"metadata":{"labels":{"role":"supervisor"},"ownerReferences":[{"apiVersion":"v1","kind":"Sandbox","name":"test","uid":"owner"}]},"spec":{
+            "automountServiceAccountToken":false,"serviceAccountName":"sandbox",
+            "securityContext":{"fsGroup":10001,"seccompProfile":{"type":"RuntimeDefault"}},
+            "schedulingGates":[{"name":"openshell.ai/bootstrap"}],
+            "containers":[native],"volumes":[
+                {"name":"bootstrap","secret":{"secretName":"private-supervisor"}},
+                {"name":"sa-token","projected":{"sources":[{"serviceAccountToken":{"audience":"openshell-gateway","expirationSeconds":3600,"path":"token"}}]}}
+            ]
+        }});
+        expected["spec"]["containers"][0]["name"] = json!("supervisor");
+        expected["spec"]["containers"][0]["image"] = json!("trusted/supervisor");
+        expected["spec"]["containers"][0]["volumeMounts"] = json!([
+            {"name":"bootstrap","mountPath":"/.openshell/supervisor","readOnly":true},
+            {"name":"sa-token","mountPath":"/var/run/secrets/openshell","readOnly":true}
+        ]);
+        let mut admitted = expected.clone();
+        admitted["spec"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(pod()["spec"]["volumes"][0].clone());
+        admitted["spec"]["initContainers"] = json!([pod()["spec"]["containers"][1]]);
+        (
+            serde_json::from_value(expected).unwrap(),
+            serde_json::from_value(admitted).unwrap(),
+        )
+    }
+
+    #[test]
+    fn supervisor_native_credentials_remain_private_and_unchanged() {
+        let contract = contract();
+        let (expected, admitted) = supervisor_fixture();
+        assert!(contract.permits_supervisor(&admitted, &expected));
+        let original = serde_json::to_value(admitted).unwrap();
+        for mutation in 0..7 {
+            let mut changed = original.clone();
+            match mutation {
+                0 => changed["spec"]["initContainers"][0]["volumeMounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"bootstrap","mountPath":"/stolen"})),
+                1 => {
+                    changed["spec"]["volumes"][1]["projected"]["sources"][0]["serviceAccountToken"]
+                        ["audience"] = json!("kubernetes");
+                }
+                2 => changed["spec"]["volumes"][0]["secret"]["secretName"] = json!("substituted"),
+                3 => {
+                    changed["spec"]["initContainers"][0]["envFrom"] =
+                        json!([{"secretRef":{"name":"private-supervisor"}}]);
+                }
+                4 => changed["spec"]["volumes"].as_array_mut().unwrap().push(
+                    json!({"name":"proxy-socket","secret":{"secretName":"private-supervisor"}}),
+                ),
+                5 => changed["spec"]["schedulingGates"] = json!([]),
+                _ => changed["spec"]["containers"][0]["securityContext"]["runAsUser"] = json!(1337),
+            }
+            let pod: Pod = serde_json::from_value(changed).unwrap();
+            assert!(
+                !contract.permits_supervisor(&pod, &expected),
+                "accepted supervisor mutation {mutation}"
+            );
+        }
     }
 }
