@@ -144,13 +144,45 @@ TLS itself remains client-first; the TCP and TLS roles are reversed here.
 Run from the matching source checkout. Select a gateway/runtime image tag that
 contains the option and is available to the cluster's nodes. Keep the values
 files from your base installation. Apply them first, the sidecar example next,
-and your current TLS and authentication overrides last:
+and your current TLS and authentication overrides last.
+
+For an existing release, export its saved values first. This carries forward
+settings supplied with Helm `--set` flags, including the OIDC issuer and audience
+and an explicitly empty TLS client-CA setting:
 
 ```shell
 export OPENSHELL_TEST_KUBECONFIG=/path/to/disposable-kubeconfig
 export OPENSHELL_IMAGE_TAG=istio-sidecar-example
 export OPENSHELL_BASE_VALUES=/path/to/base-values.yaml
-export OPENSHELL_AUTH_VALUES=/path/to/auth-and-tls-values.yaml
+umask 077
+helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" get values openshell -n openshell \
+  --output yaml > "$OPENSHELL_BASE_VALUES"
+export OPENSHELL_AUTH_VALUES="$OPENSHELL_BASE_VALUES"
+```
+
+For a new release, supply the reviewed values from the base Kubernetes setup
+instead of exporting a release. If you maintain a separate authentication file,
+set `OPENSHELL_AUTH_VALUES` to that file. Keep all required OIDC, TLS, and Secret
+reference settings, including `server.tls.clientCaSecretName: ""` when your OIDC
+setup disables the client CA.
+
+Review image pins in every imported values file before upgrading. A digest wins
+over a component tag, and a component tag wins over `global.image.tag`:
+
+| Existing pin | Required preparation |
+| --- | --- |
+| `gateway.image.tag`, `gateway.image.digest` | Remove stale pins to use the shared tag, or update them to the gateway build containing `trusted_sidecar` |
+| `supervisor.image.tag`, `supervisor.image.digest` | Remove stale pins or select the matching supervisor build |
+| `sandboxRuntime.image.tag`, `sandboxRuntime.image.digest` | Remove stale pins or select the matching sandbox runtime build |
+| `gatewayConfig.openshell.drivers.kubernetes.supervisor_image` | Remove the explicit field so the chart derives it, or update its full image reference to the matching build |
+| `gatewayConfig.openshell.drivers.kubernetes.sandbox_runtime_image` | Remove the explicit field so the chart derives it, or update its full image reference to the matching build |
+
+Preserve registry and repository overrides when aligning versions; do not replace
+a private mirror with Quay unintentionally. Check the final authentication file
+too, so it cannot reintroduce an older pin after the sidecar values. Then install
+or upgrade with the reviewed files:
+
+```shell
 ISTIOD_IP=$(kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n istio-system \
   get service istiod -o jsonpath='{.spec.clusterIP}')
 
@@ -166,8 +198,8 @@ helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" upgrade --install openshell \
   --wait
 ```
 
-The tag applies to the gateway, supervisor, and sandbox runtime. Import
-source-built images into the cluster or supply private-registry overrides in an
+The shared tag applies to all three OpenShell components when their individual
+pins and explicit driver image references are absent. Import source-built images into the cluster or supply private-registry overrides in an
 additional values file. Helm gives later values files precedence: the final file
 must preserve your OIDC issuer and audience, client-CA settings, authentication
 mode, and any other TLS overrides. Keep Secret references in these files rather
