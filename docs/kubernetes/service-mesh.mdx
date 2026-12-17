@@ -146,25 +146,56 @@ contains the option and is available to the cluster's nodes. Keep the values
 files from your base installation. Apply them first, the sidecar example next,
 and your current TLS and authentication overrides last.
 
-For an existing release, export its saved values first. This carries forward
-settings supplied with Helm `--set` flags, including the OIDC issuer and audience
-and an explicitly empty TLS client-CA setting:
+For an existing release, export its saved values to a new private file. This
+captures settings supplied with Helm `--set` flags without overwriting your
+original values files or their local edits:
 
 ```shell
 export OPENSHELL_TEST_KUBECONFIG=/path/to/disposable-kubeconfig
 export OPENSHELL_IMAGE_TAG=istio-sidecar-example
-export OPENSHELL_BASE_VALUES=/path/to/base-values.yaml
 umask 077
+OPENSHELL_SAVED_VALUES=$(mktemp "${TMPDIR:-/tmp}/openshell-saved-values.XXXXXX")
 helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" get values openshell -n openshell \
-  --output yaml > "$OPENSHELL_BASE_VALUES"
-export OPENSHELL_AUTH_VALUES="$OPENSHELL_BASE_VALUES"
+  --output yaml > "$OPENSHELL_SAVED_VALUES" &&
+  export OPENSHELL_BASE_VALUES="$OPENSHELL_SAVED_VALUES"
 ```
 
-For a new release, supply the reviewed values from the base Kubernetes setup
-instead of exporting a release. If you maintain a separate authentication file,
-set `OPENSHELL_AUTH_VALUES` to that file. Keep all required OIDC, TLS, and Secret
-reference settings, including `server.tls.clientCaSecretName: ""` when your OIDC
-setup disables the client CA.
+If the export fails, stop and correct the Helm lookup before continuing. Review
+the exported values and incorporate any intended local changes. For a new
+release, set `OPENSHELL_BASE_VALUES` to your reviewed base Kubernetes values file
+instead of exporting a release.
+
+Prepare a separate file containing only your current authentication and TLS
+overrides, then set its path:
+
+```shell
+export OPENSHELL_AUTH_VALUES=/path/to/auth-tls-values.yaml
+```
+
+Copy the actual `server.auth`, `server.tls`, and `server.disableTls` settings from
+your saved values or base configuration, along with any gateway authentication
+settings such as `gatewayConfig."openshell.gateway.oidc"`. Preserve explicit empty
+strings and Secret references. For example, an OIDC installation that disables
+client-CA verification would include:
+
+```yaml
+server:
+  disableTls: false
+  auth:
+    allowUnauthenticatedUsers: false
+  tls:
+    enableMtls: true
+    clientCaSecretName: ""
+gatewayConfig:
+  openshell.gateway.oidc:
+    issuer: https://your-idp.example.com/realms/openshell
+    audience: openshell-cli
+```
+
+Use your installation's issuer, audience, TLS mode, and additional TLS/Secret
+settings. Do not copy the entire saved release into this final overlay: image,
+pull-policy, and driver settings belong in the base layer so the sidecar example
+can override them.
 
 Review image pins in every imported values file before upgrading. A digest wins
 over a component tag, and a component tag wins over `global.image.tag`:
@@ -178,9 +209,8 @@ over a component tag, and a component tag wins over `global.image.tag`:
 | `gatewayConfig.openshell.drivers.kubernetes.sandbox_runtime_image` | Remove the explicit field so the chart derives it, or update its full image reference to the matching build |
 
 Preserve registry and repository overrides when aligning versions; do not replace
-a private mirror with Quay unintentionally. Check the final authentication file
-too, so it cannot reintroduce an older pin after the sidecar values. Then install
-or upgrade with the reviewed files:
+a private mirror with Quay unintentionally. Keep image overrides out of the final
+authentication/TLS file. Then install or upgrade with the reviewed files:
 
 ```shell
 ISTIOD_IP=$(kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n istio-system \
@@ -202,9 +232,9 @@ The shared tag applies to all three OpenShell components when their individual
 pins and explicit driver image references are absent. Import source-built images into the cluster or supply private-registry overrides in an
 additional values file. Helm gives later values files precedence: the final file
 must preserve your OIDC issuer and audience, client-CA settings, authentication
-mode, and any other TLS overrides. Keep Secret references in these files rather
-than inline credentials. If your base installation keeps these settings in one
-file, use that file for both variables.
+mode, and any other TLS overrides. Use separate base and authentication/TLS
+files, even when the original installation kept all settings in one file. Keep
+Secret references in these files rather than inline credentials.
 
 A port-forward changes how you reach the gateway; it does not bypass user
 authentication. Preserve the same authentication settings for local verification
