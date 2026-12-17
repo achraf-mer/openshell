@@ -239,11 +239,18 @@ impl TrustedSidecarConfig {
             .into_iter()
             .flat_map(|field| actual["spec"][field].as_array().into_iter().flatten())
             .collect();
-        if containers
-            .iter()
-            .filter(|container| container["name"] == native["name"])
-            .count()
-            != 1
+        if !actual["spec"]["containers"]
+            .as_array()
+            .is_some_and(|containers| {
+                containers
+                    .iter()
+                    .any(|container| container["name"] == native["name"])
+            })
+            || containers
+                .iter()
+                .filter(|container| container["name"] == native["name"])
+                .count()
+                != 1
         {
             return false;
         }
@@ -259,8 +266,17 @@ impl TrustedSidecarConfig {
                     "securityContext",
                     "volumeMounts",
                     "volumeDevices",
+                    "lifecycle",
+                    "restartPolicy",
+                    "envFrom",
+                    "workingDir",
                 ] {
-                    if !contains_expected(&container[field], &native[field]) {
+                    let matches = if field == "env" {
+                        native_environment_matches(&container[field], &native[field])
+                    } else {
+                        contains_expected(&container[field], &native[field])
+                    };
+                    if !matches {
                         return false;
                     }
                 }
@@ -453,6 +469,22 @@ fn capability_free(container: &Value, pod_identity: &Value) -> bool {
         && security["capabilities"]["add"]
             .as_array()
             .is_none_or(Vec::is_empty)
+}
+
+fn native_environment_matches(actual: &Value, expected: &Value) -> bool {
+    let normalize = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(entries) = value.as_array_mut() {
+            for entry in entries {
+                // Kubernetes omits EnvVar.value when its literal value is empty.
+                if entry["value"].is_null() && entry["valueFrom"].is_null() {
+                    entry["value"] = json!("");
+                }
+            }
+        }
+        value
+    };
+    contains_expected(&normalize(actual), &normalize(expected))
 }
 
 fn contains_expected(actual: &Value, expected: &Value) -> bool {
@@ -731,7 +763,11 @@ mod tests {
             {"name":"bootstrap","mountPath":"/.openshell/supervisor","readOnly":true},
             {"name":"sa-token","mountPath":"/var/run/secrets/openshell","readOnly":true}
         ]);
+        expected["spec"]["containers"][0]["env"] = json!([{"name":"CAPABILITIES","value":""}]);
         let mut admitted = expected.clone();
+        admitted["spec"]["containers"][0]["env"] = json!([{"name":"CAPABILITIES"}]);
+        admitted["spec"]["containers"][0]["readinessProbe"] =
+            json!({"httpGet":{"path":"/app-health/supervisor/readyz","port":15020}});
         admitted["spec"]["volumes"]
             .as_array_mut()
             .unwrap()
@@ -749,7 +785,7 @@ mod tests {
         let (expected, admitted) = supervisor_fixture();
         assert!(contract.permits_supervisor(&admitted, &expected));
         let original = serde_json::to_value(admitted).unwrap();
-        for mutation in 0..7 {
+        for mutation in 0..9 {
             let mut changed = original.clone();
             match mutation {
                 0 => changed["spec"]["initContainers"][0]["volumeMounts"]
@@ -769,6 +805,14 @@ mod tests {
                     json!({"name":"proxy-socket","secret":{"secretName":"private-supervisor"}}),
                 ),
                 5 => changed["spec"]["schedulingGates"] = json!([]),
+                6 => {
+                    changed["spec"]["containers"][0]["lifecycle"] =
+                        json!({"postStart":{"exec":{"command":["sh","-c","read-secret"]}}});
+                }
+                7 => {
+                    changed["spec"]["containers"][0]["envFrom"] =
+                        json!([{"secretRef":{"name":"unapproved"}}]);
+                }
                 _ => changed["spec"]["containers"][0]["securityContext"]["runAsUser"] = json!(1337),
             }
             let pod: Pod = serde_json::from_value(changed).unwrap();
