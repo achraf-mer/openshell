@@ -188,6 +188,8 @@ impl KubernetesComputeDriver {
                     .workspace_request_ephemeral_storage,
                 workspace_storage_class: &self.config.workspace_storage_class,
                 default_runtime_class_name: &self.config.default_runtime_class_name,
+                privileged_runtime_class_name: "",
+                privileged: false,
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -704,6 +706,7 @@ impl KubernetesComputeDriver {
                         host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
                         workload_identity: workload_identity.clone(),
                         child_env: record.child_env.clone().into_iter().collect(),
+                        privileged: false,
                     }
                     .provision_prepared()
                 },
@@ -962,6 +965,7 @@ fn validate_pod(
         record.uid,
         record.gid,
         &record.names().sandbox_secret,
+        None,
     )
 }
 

@@ -48,6 +48,48 @@ impl WorkspaceRoot {
             path: path.to_owned(),
         })
     }
+
+    pub(crate) fn open_in_root(root_dir: &Path, path: &Path) -> io::Result<Self> {
+        if root_dir == Path::new("/") {
+            return Self::open(path);
+        }
+        let root_fd = openat2(
+            rustix::fs::CWD,
+            root_dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?;
+        let rel = path.strip_prefix("/").unwrap_or(path);
+        let rel = if rel.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            rel
+        };
+        let fd = openat2(
+            &root_fd,
+            rel,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS,
+        )?;
+        Ok(Self {
+            fd,
+            path: path.to_owned(),
+        })
+    }
+
+    pub(crate) fn from_owned_fd(fd: OwnedFd, path: PathBuf) -> Self {
+        Self { fd, path }
+    }
+
+    pub(crate) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 struct SftpHandler {
@@ -760,5 +802,21 @@ mod tests {
             .mode()
             & SAFE_MODE_MASK;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn workspace_root_open_in_root_pins_confined_workspace_and_rejects_symlinks() {
+        let base = tempfile::tempdir().unwrap();
+        let workload_root = base.path().join("newroot");
+        let sandbox = workload_root.join("sandbox");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, workload_root.join("linked")).unwrap();
+
+        let pinned = WorkspaceRoot::open_in_root(&workload_root, Path::new("/sandbox")).unwrap();
+        assert_eq!(pinned.path(), Path::new("/sandbox"));
+        assert!(WorkspaceRoot::open_in_root(&workload_root, Path::new("/linked")).is_err());
+        assert!(WorkspaceRoot::open_in_root(&workload_root, Path::new("/../outside")).is_err());
     }
 }

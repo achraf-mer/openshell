@@ -171,6 +171,11 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
         }
     }
 
+    let privileged = std::env::var("OPENSHELL_VM_PRIVILEGED").as_deref() == Ok("1");
+    if privileged {
+        wipe_privileged_overlay_upper(Path::new("/overlay/upper"))?;
+    }
+
     // Overlayfs takes the root's owner and mode from upper, which the host
     // creates under the gateway's umask. Normalize before mounting overlayfs.
     chown_path(Path::new("/overlay/upper"), 0, 0)
@@ -206,17 +211,28 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
     }
 
     let root = Path::new("/newroot");
-    for path in ["/proc", "/sys", "/tmp", "/dev", "/run"] {
-        bind_mount_into_root(Path::new(path), root);
-    }
-    for (rel, fstype) in [
-        ("dev/pts", "devpts"),
-        ("dev/shm", "tmpfs"),
-        ("sys/fs/cgroup", "cgroup2"),
-    ] {
-        let target = root.join(rel);
-        let _ = fs::create_dir_all(&target);
-        let _ = mount_call(Some(fstype), &target, Some(fstype), 0, None);
+    if privileged {
+        let _ = fs::create_dir_all("/sys/fs/cgroup");
+        let _ = mount_call(
+            Some("cgroup2"),
+            Path::new("/sys/fs/cgroup"),
+            Some("cgroup2"),
+            0,
+            None,
+        );
+    } else {
+        for path in ["/proc", "/sys", "/tmp", "/dev", "/run"] {
+            bind_mount_into_root(Path::new(path), root);
+        }
+        for (rel, fstype) in [
+            ("dev/pts", "devpts"),
+            ("dev/shm", "tmpfs"),
+            ("sys/fs/cgroup", "cgroup2"),
+        ] {
+            let target = root.join(rel);
+            let _ = fs::create_dir_all(&target);
+            let _ = mount_call(Some(fstype), &target, Some(fstype), 0, None);
+        }
     }
 
     reconcile_sandbox_account_from_env(root, log)?;
@@ -257,8 +273,11 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
         .parent()
         .ok_or_else(|| format!("bootstrap path '{bootstrap_guest}' has no parent"))?;
 
-    let launch =
-        prepare_capability_free_launch(root, &init_mode, &bootstrap_guest, state_dir_in_root, log)?;
+    let launch = if privileged {
+        prepare_privileged_launch(root, &bootstrap_in_root, state_dir_in_root, log)?
+    } else {
+        prepare_capability_free_launch(root, &init_mode, &bootstrap_guest, state_dir_in_root, log)?
+    };
 
     let sandbox_pid = spawn_sandbox_child(&launch)?;
     if is_pid1 {
@@ -269,6 +288,94 @@ fn run_vm_init_inner(log: &Logger, is_pid1: bool) -> Result<i32, String> {
     let exit_code = reap_until_child_exits(sandbox_pid);
     SANDBOX_CHILD_PID.store(0, Ordering::Release);
     Ok(exit_code)
+}
+
+fn prepare_privileged_launch(
+    root: &Path,
+    bootstrap_in_root: &Path,
+    state_dir_in_root: &Path,
+    log: &Logger,
+) -> Result<ChildLaunchSpec, String> {
+    let run_dir = Path::new("/run/openshell");
+    fs::create_dir_all(run_dir).map_err(|e| format!("mkdir {}: {e}", run_dir.display()))?;
+    // Mount a dedicated runtime-private tmpfs on `/run/openshell` so its
+    // superblock (`runtime_sb_dev`) is distinct from `/run` and `/` and holds
+    // bootstrap secrets before `openshell-sandbox --privileged` starts.
+    let run_dev = fs::metadata(run_dir)
+        .map_err(|e| format!("stat {}: {e}", run_dir.display()))?
+        .dev();
+    let parent_dev = fs::metadata("/run")
+        .map_err(|e| format!("stat /run: {e}"))?
+        .dev();
+    if run_dev == parent_dev {
+        mount_call(
+            Some("tmpfs"),
+            run_dir,
+            Some("tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=0700"),
+        )
+        .map_err(|e| format!("mount tmpfs on {}: {e}", run_dir.display()))?;
+    }
+    let bootstrap_dir = run_dir.join("bootstrap");
+    let tls_dir = run_dir.join("tls");
+    fs::create_dir_all(&bootstrap_dir)
+        .map_err(|e| format!("mkdir {}: {e}", bootstrap_dir.display()))?;
+    fs::create_dir_all(&tls_dir).map_err(|e| format!("mkdir {}: {e}", tls_dir.display()))?;
+    chmod_path(run_dir, 0o700).map_err(|e| format!("chmod /run/openshell: {e}"))?;
+    chmod_path(&bootstrap_dir, 0o700)
+        .map_err(|e| format!("chmod /run/openshell/bootstrap: {e}"))?;
+    chmod_path(&tls_dir, 0o755).map_err(|e| format!("chmod /run/openshell/tls: {e}"))?;
+
+    for entry in fs::read_dir(state_dir_in_root)
+        .map_err(|e| format!("read {}: {e}", state_dir_in_root.display()))?
+    {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let dst = bootstrap_dir.join(entry.file_name());
+        fs::copy(&src, &dst)
+            .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+        chmod_path(&dst, 0o600).map_err(|e| format!("chmod {}: {e}", dst.display()))?;
+    }
+    fs::remove_dir_all(state_dir_in_root)
+        .map_err(|e| format!("remove {}: {e}", state_dir_in_root.display()))?;
+
+    let bootstrap_mp = root.join(".openshell-bootstrap");
+    let _ = umount_call(&bootstrap_mp, 0);
+    let _ = fs::remove_dir(&bootstrap_mp);
+
+    let bootstrap_file_name = bootstrap_in_root
+        .file_name()
+        .ok_or_else(|| "bootstrap path has no file name".to_string())?;
+    let priv_bootstrap = bootstrap_dir.join(bootstrap_file_name);
+    log.log(&format!(
+        "spawning openshell-sandbox --privileged (workload root: {})",
+        root.display()
+    ));
+
+    let argv = [
+        SANDBOX_BINARY_PATH,
+        "--bootstrap",
+        priv_bootstrap
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 bootstrap path".to_string())?,
+        "--privileged",
+        "--workload-root",
+        root.to_str()
+            .ok_or_else(|| "non-UTF-8 workload root".to_string())?,
+    ]
+    .into_iter()
+    .map(to_cstring)
+    .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ChildLaunchSpec {
+        chroot_dir: None,
+        exec_path: to_cstring(SANDBOX_BINARY_PATH)?,
+        argv,
+    })
 }
 
 fn prepare_capability_free_launch(
@@ -412,21 +519,27 @@ fn reap_until_child_exits(sandbox_pid: libc::pid_t) -> i32 {
 }
 
 fn shutdown_and_reboot(log: &Logger, exit_code: i32) -> ! {
-    // Signal any remaining guest processes, wait briefly, then SIGKILL stragglers.
-    // SAFETY: PID 1 shutting down the guest VM.
-    unsafe {
-        libc::kill(-1, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        let mut status: libc::c_int = 0;
-        // SAFETY: non-blocking waitpid drains exited processes during shutdown.
-        let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
-        if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            break;
+    // In privileged mode, the BPF LSM seal drops as soon as the shim exits.
+    // Skip the graceful SIGTERM grace period and SIGKILL immediately so
+    // workload processes never get an unsealed window.
+    let privileged = std::env::var("OPENSHELL_VM_PRIVILEGED").as_deref() == Ok("1");
+    if !privileged {
+        // Signal any remaining guest processes, wait briefly, then SIGKILL stragglers.
+        // SAFETY: PID 1 shutting down the guest VM.
+        unsafe {
+            libc::kill(-1, libc::SIGTERM);
         }
-        if pid <= 0 {
-            std::thread::sleep(Duration::from_millis(25));
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let mut status: libc::c_int = 0;
+            // SAFETY: non-blocking waitpid drains exited processes during shutdown.
+            let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
+            if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                break;
+            }
+            if pid <= 0 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
     // SAFETY: PID 1 final termination sweep before unmounting and rebooting.
@@ -529,6 +642,18 @@ fn remove_path_entry(path: &Path) -> Result<(), String> {
         fs::remove_dir_all(path).map_err(|e| format!("remove_dir_all {}: {e}", path.display()))?;
     } else {
         fs::remove_file(path).map_err(|e| format!("remove_file {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn wipe_privileged_overlay_upper(upper: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(upper).map_err(|e| format!("read {}: {e}", upper.display()))? {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let name = entry.file_name();
+        if name == "sandbox" || name == ".openshell" {
+            continue;
+        }
+        remove_path_entry(&entry.path())?;
     }
     Ok(())
 }
@@ -1172,7 +1297,18 @@ fn load_env_file_if_present(path: &Path) {
     let Ok(content) = fs::read_to_string(path) else {
         return;
     };
+    let privileged_from_vmm = std::env::var("OPENSHELL_VM_PRIVILEGED").as_deref() == Ok("1");
     for (key, value) in parse_env_file(&content) {
+        // Never allow the writable overlay env file to disable or toggle the
+        // VMM-authoritative privileged mode flag, or hijack PATH in privileged
+        // mode.
+        if key == "OPENSHELL_VM_PRIVILEGED" && std::env::var_os("OPENSHELL_VM_PRIVILEGED").is_some()
+        {
+            continue;
+        }
+        if privileged_from_vmm && key == "PATH" {
+            continue;
+        }
         // SAFETY: vm-init is single-threaded.
         unsafe {
             std::env::set_var(key, value);
@@ -1405,6 +1541,32 @@ export OPENSHELL_MSG=\"hello \\\"world\\\" \\$1 \\\\path\\nline2\"
         assert_eq!(sandbox_owner_for_root(dir.path()), (20001, 20002));
         let passwd = fs::read_to_string(etc.join("passwd")).unwrap();
         assert!(passwd.contains("sandbox:x:20001:20002:Custom:/home/sb:/bin/bash"));
+    }
+
+    #[test]
+    fn wipe_privileged_overlay_upper_preserves_sandbox_and_openshell() {
+        let upper = tempfile::tempdir().unwrap();
+        fs::create_dir_all(upper.path().join("sandbox")).unwrap();
+        fs::create_dir_all(upper.path().join(".openshell/state")).unwrap();
+        fs::create_dir_all(upper.path().join("opt/openshell/init.d")).unwrap();
+        fs::write(upper.path().join("opt/openshell/init.d/00-ext.sh"), b"ok").unwrap();
+        fs::write(
+            upper.path().join("opt/openshell/init.d.manifest"),
+            b"00-ext.sh\n",
+        )
+        .unwrap();
+        fs::write(upper.path().join("opt/openshell/extra"), b"wipe").unwrap();
+        fs::create_dir_all(upper.path().join("opt/other")).unwrap();
+        fs::create_dir_all(upper.path().join("etc")).unwrap();
+        fs::write(upper.path().join("etc/shadow"), b"mutated").unwrap();
+        fs::write(upper.path().join(".hidden"), b"tmp").unwrap();
+
+        wipe_privileged_overlay_upper(upper.path()).unwrap();
+        assert!(upper.path().join("sandbox").is_dir());
+        assert!(upper.path().join(".openshell/state").is_dir());
+        assert!(!upper.path().join("opt").exists());
+        assert!(!upper.path().join("etc").exists());
+        assert!(!upper.path().join(".hidden").exists());
     }
 
     #[test]

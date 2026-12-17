@@ -42,7 +42,7 @@ mod linux {
     use openshell_core::jwt::{
         SandboxId, SessionJwtVerifier, SessionTokenProfile, SessionVerificationKey, SystemJwtClock,
     };
-    use openshell_core::provider_credentials::ProviderCredentialState;
+    use openshell_core::provider_credentials::{ChildEnvironmentSnapshot, ProviderCredentialState};
     use openshell_isolation_interface::contract::{
         BoundaryConfirmation, LoopbackTarget, ResolvedWorkloadIdentity,
     };
@@ -308,6 +308,18 @@ mod linux {
             format!("decode boundary config {}: {error}", config_path.display())
         })?;
         validate_config(&config)?;
+        match config.privileged_profile() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(
+                    "boundary config selects privileged mode; launch openshell-sandbox with --privileged"
+                        .to_string(),
+                );
+            }
+            Err(error) => {
+                return Err(format!("invalid privileged boundary config claim: {error}"));
+            }
+        }
         validate_runtime_resource_claims(&config)?;
         validate_running_identity(
             &config.workload_identity,
@@ -354,6 +366,88 @@ mod linux {
             launcher,
             qualification,
         )?);
+        serve_then_stop(process_runtime, &config.listener, runtime)
+    }
+
+    pub fn run_privileged_boundary(config_path: &Path, workload_root: &Path) -> Result<(), String> {
+        install_boundary_signal_handlers()?;
+        make_boundary_nondumpable()?;
+        disable_core_dumps()?;
+        let bytes = std::fs::read(config_path)
+            .map_err(|error| format!("read boundary config {}: {error}", config_path.display()))?;
+        let config: BoundaryConfig = serde_json::from_slice(&bytes).map_err(|error| {
+            format!("decode boundary config {}: {error}", config_path.display())
+        })?;
+        validate_config(&config)?;
+        let profile = config
+            .privileged_profile()
+            .map_err(|error| format!("invalid privileged profile: {error}"))?
+            .ok_or_else(|| {
+                "openshell-sandbox --privileged requires a privileged boundary bootstrap"
+                    .to_string()
+            })?;
+        validate_runtime_resource_claims(&config)?;
+        std::fs::remove_file(config_path).map_err(|error| {
+            format!("consume boundary config {}: {error}", config_path.display())
+        })?;
+        crate::process::install_boundary_user_environment(config.child_env.clone())?;
+        if nix::unistd::getpid().as_raw() != 1 {
+            rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
+                .map_err(|error| format!("become child subreaper: {error}"))?;
+        }
+        crate::managed_children::start_orphan_reaper()
+            .map_err(|error| format!("start sandbox orphan reaper: {error}"))?;
+        let protected_control_port = match &config.listener {
+            BoundaryListenerConfig::TlsTcp { address, .. } => Some(address.port()),
+            BoundaryListenerConfig::RuntimeInitiatedTlsTcp { addresses, .. } => {
+                addresses.first().map(std::net::SocketAddr::port)
+            }
+            BoundaryListenerConfig::Unix { .. }
+            | BoundaryListenerConfig::Vsock { .. }
+            | BoundaryListenerConfig::RuntimeInitiatedUnix { .. }
+            | BoundaryListenerConfig::RuntimeInitiatedVsock { .. } => None,
+        };
+        let process_runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("create boundary process runtime: {error}"))?;
+        let runtime_guard = process_runtime.enter();
+        let (privileged_runtime, launcher, network_broker) =
+            crate::privileged::PrivilegedRuntime::start(
+                profile,
+                workload_root.to_path_buf(),
+                protected_control_port,
+            )
+            .map_err(|error| format!("start privileged sandbox runtime: {error}"))?;
+        drop(runtime_guard);
+        let dummy_qualification = crate::RuntimeQualification {
+            seccomp: openshell_sandbox_backend::boundary_protocol::SeccompEvidence {
+                new_listener: true,
+                notification_round_trip: true,
+                id_validation: true,
+                addfd_send: true,
+                retained_socket_operation: true,
+                proc_fd_identity: true,
+                task_memory_read: true,
+            },
+            landlock_abi: 0,
+            landlock_allow_deny: false,
+            udp_dns_round_trip: true,
+            tcp_dns_round_trip: true,
+            tcp_allow_round_trip: true,
+            tcp_deny_round_trip: true,
+            socket_loopback_confinement: true,
+        };
+        let runtime = Arc::new(
+            BoundaryRuntime::new(
+                config.clone(),
+                process_runtime.handle().clone(),
+                network_broker,
+                launcher,
+                dummy_qualification,
+            )?
+            .with_privileged(privileged_runtime),
+        );
         serve_then_stop(process_runtime, &config.listener, runtime)
     }
 
@@ -2652,6 +2746,7 @@ mod linux {
         network_broker: NetworkBroker,
         workload_launcher: crate::linux::workload_launcher::WorkloadLauncher,
         qualification: crate::RuntimeQualification,
+        privileged: Option<Arc<crate::privileged::PrivilegedRuntime>>,
     }
 
     #[derive(Clone)]
@@ -2972,7 +3067,16 @@ mod linux {
                 network_broker,
                 workload_launcher,
                 qualification,
+                privileged: None,
             })
+        }
+
+        fn with_privileged(
+            mut self,
+            privileged: Arc<crate::privileged::PrivilegedRuntime>,
+        ) -> Self {
+            self.privileged = Some(privileged);
+            self
         }
 
         #[cfg(test)]
@@ -2997,7 +3101,27 @@ mod linux {
             Ok(principal)
         }
 
-        fn discover_image_policy() -> Response {
+        fn discover_image_policy(&self) -> Response {
+            if let Some(priv_rt) = &self.privileged {
+                return match crate::privileged::discover_workload_image_policy(
+                    priv_rt.workload_root(),
+                ) {
+                    crate::privileged::DiscoveredImagePolicy::Found(yaml) => {
+                        Response::ImagePolicy {
+                            yaml: Some(yaml),
+                            invalid: false,
+                        }
+                    }
+                    crate::privileged::DiscoveredImagePolicy::Missing => Response::ImagePolicy {
+                        yaml: None,
+                        invalid: false,
+                    },
+                    crate::privileged::DiscoveredImagePolicy::Invalid => Response::ImagePolicy {
+                        yaml: None,
+                        invalid: true,
+                    },
+                };
+            }
             Self::discover_image_policy_from_paths(&[
                 openshell_policy::CONTAINER_POLICY_PATH,
                 openshell_policy::LEGACY_CONTAINER_POLICY_PATH,
@@ -3221,6 +3345,9 @@ mod linux {
             if let SupervisorConnectionState::Frozen { recovery_id } = *connection
                 && let Some(process) = process
             {
+                if let Some(priv_rt) = &self.privileged {
+                    priv_rt.thaw_workload();
+                }
                 if !process.boundary_runtime.resume(recovery_id) {
                     return Err((
                         BoundaryErrorKind::Process,
@@ -3322,13 +3449,20 @@ mod linux {
                 // The recovery identity is allocated before the freeze so a
                 // failed deferred sweep can name it.
                 let recovery_id = self.next_recovery_id.fetch_add(1, Ordering::Relaxed);
+                let mut freeze_failed = false;
                 if let Some(process) = &process {
                     self.network_broker.set_workload_frozen(true);
+                    if let Some(priv_rt) = &self.privileged
+                        && !priv_rt.freeze_workload()
+                    {
+                        freeze_failed = true;
+                    }
                     let _ = process.boundary_runtime.freeze(recovery_id);
                 }
                 *connection = SupervisorConnectionState::Frozen { recovery_id };
-                recovery_id
+                (recovery_id, freeze_failed)
             };
+            let (recovery_id, freeze_failed) = recovery_id;
             tracing::warn!(
                 recovery_id,
                 "Sandbox Protocol connection lost; workload frozen pending authenticated recovery"
@@ -3347,8 +3481,13 @@ mod linux {
                     .build()
             );
             // The supervisor whose connection was in force chose how long its
-            // replacement may take.
-            let recovery_timeout = recovery_offer.unwrap_or(self.default_recovery_timeout);
+            // replacement may take. If cgroup freeze failed in privileged mode,
+            // expire immediately instead of leaving the workload running unsupervised.
+            let recovery_timeout = if freeze_failed {
+                Duration::ZERO
+            } else {
+                recovery_offer.unwrap_or(self.default_recovery_timeout)
+            };
             #[cfg(test)]
             lock(&self.scheduled_recoveries).push(recovery_timeout);
             let runtime = Arc::downgrade(self);
@@ -3393,11 +3532,16 @@ mod linux {
                     .message("Supervisor recovery expired; terminating sandbox workload")
                     .build()
             );
+            if let Some(priv_rt) = &self.privileged {
+                priv_rt.kill_workload();
+            }
             if let Some(process) = process
                 && let Err(error) = Self::terminate_process_tree(&process, true).await
             {
                 tracing::error!(%error, "sandbox workload did not terminate after recovery loss");
-                return;
+                if self.privileged.is_none() {
+                    return;
+                }
             }
             *lock(&self.supervisor_connection) = SupervisorConnectionState::Terminal;
         }
@@ -3422,10 +3566,16 @@ mod linux {
                     | RuntimeState::Ready(_) => None,
                 }
             };
+            if let Some(priv_rt) = &self.privileged {
+                priv_rt.thaw_workload();
+            }
             let terminated = match process {
                 Some(process) => Self::terminate_process_tree(&process, false).await,
                 None => Ok(()),
             };
+            if let Some(priv_rt) = &self.privileged {
+                priv_rt.kill_workload();
+            }
             // The host may end the VM on acknowledgement. Flush dirty writes
             // first, even if process termination failed.
             self.flush_filesystem().await;
@@ -3533,7 +3683,7 @@ mod linux {
             let request_id = envelope.request_id;
             let payload_digest = envelope.payload_digest;
             let response = match envelope.request {
-                Request::DiscoverPolicy => Self::discover_image_policy(),
+                Request::DiscoverPolicy => self.discover_image_policy(),
                 Request::Attach {
                     policy,
                     supervisor_takeover,
@@ -3856,8 +4006,39 @@ mod linux {
             {
                 return guest_error(BoundaryErrorKind::Denied, error);
             }
+            if self.privileged.is_some() {
+                let sandbox_policy: openshell_core::policy::SandboxPolicy = policy.clone().into();
+                if matches!(
+                    sandbox_policy.landlock.compatibility,
+                    openshell_core::policy::LandlockCompatibility::HardRequirement
+                ) {
+                    return guest_error(
+                        BoundaryErrorKind::Denied,
+                        "privileged mode enforces filesystem policy via BPF LSM and does not support landlock.compatibility: hard_requirement",
+                    );
+                }
+                if matches!(
+                    sandbox_policy.network.mode,
+                    openshell_core::policy::NetworkMode::Allow
+                ) {
+                    return guest_error(
+                        BoundaryErrorKind::Denied,
+                        "privileged mode does not permit unrestricted network mode",
+                    );
+                }
+            }
             let accepted = match &*state {
                 RuntimeState::AwaitingAttach => {
+                    if let Some(priv_rt) = &self.privileged {
+                        let sandbox_policy: openshell_core::policy::SandboxPolicy =
+                            policy.clone().into();
+                        if let Err(error) = priv_rt.apply_policy(&sandbox_policy, "/sandbox") {
+                            return guest_error(
+                                BoundaryErrorKind::Process,
+                                format!("apply BPF LSM policy: {error}"),
+                            );
+                        }
+                    }
                     let prepared = match PreparedBoundary::establish(self.network_broker.clone()) {
                         Ok(prepared) => prepared,
                         Err(error) => return guest_error(BoundaryErrorKind::Process, error),
@@ -3967,6 +4148,26 @@ mod linux {
         }
 
         fn measure_confirmation(&self) -> Result<BoundaryConfirmation, String> {
+            if let Some(priv_rt) = &self.privileged {
+                self.network_broker
+                    .confirm_healthy()
+                    .map_err(|error| format!("verify sandbox network broker: {error}"))?;
+                if !self.workload_launcher.is_alive() {
+                    return Err("sandbox workload launcher is not running".to_string());
+                }
+                let audit = priv_rt.audit_evidence(true);
+                let backend_audit = serde_json::to_value(audit).map_err(|error| {
+                    format!("encode privileged sandbox audit evidence: {error}")
+                })?;
+                return Ok(BoundaryConfirmation {
+                    generation: self.config.generation.clone(),
+                    identity: self.config.workload_identity.clone(),
+                    session_id: self.config.session_id,
+                    provisioning_evidence_digest: self.config.provisioning_evidence.evidence_digest,
+                    resource_claims: self.config.resource_claims.clone(),
+                    backend_audit,
+                });
+            }
             validate_running_identity(
                 &self.config.workload_identity,
                 allows_runtime_supplementary_groups(&self.config),
@@ -4043,7 +4244,12 @@ mod linux {
                     "boundary must be attached before start_agent",
                 );
             };
-            let spec = match resolve_agent_spec(spec) {
+            let spec = match resolve_agent_spec(
+                spec,
+                self.privileged
+                    .as_deref()
+                    .map(crate::privileged::PrivilegedRuntime::workload_root),
+            ) {
                 Ok(spec) => spec,
                 Err(error) => return guest_error(BoundaryErrorKind::Process, error),
             };
@@ -4088,6 +4294,67 @@ mod linux {
                     BoundaryErrorKind::Invalid,
                     format!("invalid provider files: {error}"),
                 );
+            }
+            if let Some(priv_rt) = &self.privileged {
+                if let Err(error) = priv_rt.install_provider_files(&provider_files) {
+                    return guest_error(
+                        BoundaryErrorKind::Process,
+                        format!("install privileged provider files: {error}"),
+                    );
+                }
+                let ca_file_paths = match (ca_cert.as_deref(), ca_bundle.as_deref()) {
+                    (Some(cert), Some(bundle)) => {
+                        match priv_rt.install_ca_material(cert.as_bytes(), bundle.as_bytes()) {
+                            Ok(paths) => Some(paths),
+                            Err(error) => {
+                                return guest_error(
+                                    BoundaryErrorKind::Process,
+                                    format!("install privileged CA material: {error}"),
+                                );
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let mut policy: openshell_core::policy::SandboxPolicy = policy.into();
+                if let Err(error) =
+                    priv_rt.apply_policy(&policy, spec.workdir.as_deref().unwrap_or("/sandbox"))
+                {
+                    return guest_error(
+                        BoundaryErrorKind::Process,
+                        format!("apply BPF LSM policy: {error}"),
+                    );
+                }
+                policy.process.run_as_user = Some("0".to_string());
+                policy.process.run_as_group = Some("0".to_string());
+                let launch = ManagedProcessLaunch {
+                    process_id: format!("{}:main:0", self.config.generation),
+                    spec,
+                    policy,
+                    provider_env_revision,
+                    provider_env,
+                    ca_file_paths,
+                };
+                let process = match ManagedProcess::spawn(
+                    &self.process_runtime,
+                    &self.workload_launcher,
+                    launch,
+                    prepared.clone(),
+                ) {
+                    Ok(process) => Arc::new(process),
+                    Err(error) => return guest_error(BoundaryErrorKind::Process, error),
+                };
+                *lock(&self.started_agent) = Some(requested);
+                let process_id = process.process_id();
+                let revision = process.provider_credentials.snapshot().revision;
+                let generation = *lock(&process.provider_environment_generation);
+                *state = RuntimeState::Running(process);
+                tracing::info!("Privileged workload canonical process started");
+                return Response::Started {
+                    process_id,
+                    provider_env_revision: revision,
+                    provider_env_generation: generation,
+                };
             }
             let ca_file_paths = match install_ca_material(ca_cert, ca_bundle) {
                 Ok(paths) => paths,
@@ -4189,48 +4456,29 @@ mod linux {
             if let Err(error) = self.network_broker.confirm_healthy() {
                 return guest_error(BoundaryErrorKind::Unavailable, error.to_string());
             }
-            if let Err(error) = crate::provider_files::ProviderFiles::validate(&provider_files) {
-                return guest_error(
-                    BoundaryErrorKind::Invalid,
-                    format!("invalid provider files: {error}"),
-                );
-            }
-            let requested_revision = revision;
-            let revision = match process
-                .provider_credentials
-                .compare_and_install_child_env_snapshot(current.revision, revision, provider_env)
-            {
-                Ok(revision) => revision,
-                Err(error) => return guest_error(BoundaryErrorKind::Process, error.to_string()),
-            };
-            if revision != requested_revision {
-                return guest_error(
-                    BoundaryErrorKind::Invalid,
-                    "provider environment changed during update",
-                );
-            }
-            let provider_file_count = provider_files.len();
-            if let Err(error) = self.network_broker.provider_files().replace(provider_files) {
-                return guest_error(
-                    BoundaryErrorKind::Process,
-                    format!("install provider files: {error}"),
-                );
-            }
-            *installed_generation = generation;
-            openshell_ocsf::ocsf_emit!(
-                openshell_ocsf::ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
-                    .severity(openshell_ocsf::SeverityId::Informational)
-                    .status(openshell_ocsf::StatusId::Success)
-                    .message(format!(
-                        "Provider file snapshot updated [file_count:{provider_file_count}]"
-                    ))
-                    .build()
-            );
-            Response::ProviderEnvironmentUpdated {
-                revision,
-                generation,
-                applied: true,
-            }
+            apply_provider_environment_update(
+                &process.provider_credentials,
+                &mut installed_generation,
+                current,
+                ProviderEnvironmentUpdate {
+                    generation,
+                    revision,
+                    provider_env,
+                    provider_files,
+                },
+                |files| {
+                    self.privileged.as_ref().map_or_else(
+                        || Ok(None),
+                        |priv_rt| priv_rt.stage_provider_files(files).map(Some),
+                    )
+                },
+                |staged, files| {
+                    staged.map_or_else(
+                        || self.network_broker.provider_files().replace(files),
+                        |staged| staged.commit().map(|_| ()),
+                    )
+                },
+            )
         }
 
         fn wait(&self, process_id: &str) -> Response {
@@ -4507,19 +4755,30 @@ mod linux {
         ca_file_paths: Option<(std::path::PathBuf, std::path::PathBuf)>,
     }
 
-    fn resolve_agent_spec(mut spec: AgentSpecWire) -> Result<AgentSpecWire, String> {
+    fn resolve_agent_spec(
+        mut spec: AgentSpecWire,
+        workload_root: Option<&Path>,
+    ) -> Result<AgentSpecWire, String> {
         if !spec.program.is_empty() {
             return Ok(spec);
         }
         if !spec.args.is_empty() {
             return Err("default agent command cannot include arguments".to_string());
         }
-        let shell = openshell_core::shell::detect_login_shell();
-        if !openshell_core::shell::is_executable(&shell) {
-            return Err(format!(
-                "sandbox image does not provide an executable login shell at {shell}"
-            ));
-        }
+        let shell = if let Some(root) = workload_root {
+            crate::privileged::find_workload_login_shell(root).ok_or_else(|| {
+                "sandbox image does not provide an executable login shell in workload root"
+                    .to_string()
+            })?
+        } else {
+            let shell = openshell_core::shell::detect_login_shell();
+            if !openshell_core::shell::is_executable(&shell) {
+                return Err(format!(
+                    "sandbox image does not provide an executable login shell at {shell}"
+                ));
+            }
+            shell
+        };
         spec.program = shell;
         spec.args = vec!["-l".to_string()];
         Ok(spec)
@@ -4900,6 +5159,84 @@ mod linux {
             _ => BoundaryErrorKind::Denied,
         };
         (kind, error.to_string())
+    }
+
+    struct ProviderEnvironmentUpdate {
+        generation: u64,
+        revision: u64,
+        provider_env: std::collections::HashMap<String, String>,
+        provider_files: std::collections::HashMap<String, String>,
+    }
+
+    fn apply_provider_environment_update<S, StageFn, CommitFn>(
+        provider_credentials: &ProviderCredentialState,
+        installed_generation: &mut u64,
+        current: ChildEnvironmentSnapshot,
+        update: ProviderEnvironmentUpdate,
+        stage_files: StageFn,
+        commit_files: CommitFn,
+    ) -> Response
+    where
+        StageFn: FnOnce(&std::collections::HashMap<String, String>) -> io::Result<S>,
+        CommitFn: FnOnce(S, std::collections::HashMap<String, String>) -> io::Result<()>,
+    {
+        if let Err(error) = crate::provider_files::ProviderFiles::validate(&update.provider_files) {
+            return guest_error(
+                BoundaryErrorKind::Invalid,
+                format!("invalid provider files: {error}"),
+            );
+        }
+        let staged = match stage_files(&update.provider_files) {
+            Ok(staged) => staged,
+            Err(error) => {
+                return guest_error(
+                    BoundaryErrorKind::Process,
+                    format!("stage provider files: {error}"),
+                );
+            }
+        };
+        let requested_revision = update.revision;
+        let revision = match provider_credentials.compare_and_install_child_env_snapshot(
+            current.revision,
+            update.revision,
+            update.provider_env,
+        ) {
+            Ok(revision) => revision,
+            Err(error) => return guest_error(BoundaryErrorKind::Process, error.to_string()),
+        };
+        if revision != requested_revision {
+            return guest_error(
+                BoundaryErrorKind::Invalid,
+                "provider environment changed during update",
+            );
+        }
+        let provider_file_count = update.provider_files.len();
+        if let Err(error) = commit_files(staged, update.provider_files) {
+            let _ = provider_credentials.compare_and_install_child_env_snapshot(
+                revision,
+                current.revision,
+                current.environment,
+            );
+            return guest_error(
+                BoundaryErrorKind::Process,
+                format!("install provider files: {error}"),
+            );
+        }
+        *installed_generation = update.generation;
+        openshell_ocsf::ocsf_emit!(
+            openshell_ocsf::ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
+                .severity(openshell_ocsf::SeverityId::Informational)
+                .status(openshell_ocsf::StatusId::Success)
+                .message(format!(
+                    "Provider file snapshot updated [file_count:{provider_file_count}]"
+                ))
+                .build()
+        );
+        Response::ProviderEnvironmentUpdated {
+            revision,
+            generation: update.generation,
+            applied: true,
+        }
     }
 
     fn guest_error(kind: BoundaryErrorKind, message: impl Into<String>) -> Response {
@@ -5615,14 +5952,17 @@ mod linux {
 
         #[test]
         fn scratch_agent_command_resolves_inside_the_workload_filesystem() {
-            let resolved = resolve_agent_spec(AgentSpecWire {
-                program: String::new(),
-                args: Vec::new(),
-                workdir: Some("/sandbox".to_string()),
-                timeout_secs: 0,
-                interactive: true,
-                otlp_relay_active: false,
-            })
+            let resolved = resolve_agent_spec(
+                AgentSpecWire {
+                    program: String::new(),
+                    args: Vec::new(),
+                    workdir: Some("/sandbox".to_string()),
+                    timeout_secs: 0,
+                    interactive: true,
+                    otlp_relay_active: false,
+                },
+                None,
+            )
             .expect("resolve scratch command");
 
             assert!(openshell_core::shell::is_executable(&resolved.program));
@@ -11292,6 +11632,178 @@ mod linux {
                 "serve ended with an unexpected error: {message}"
             );
         }
+
+        #[test]
+        fn privileged_provider_refresh_failure_preserves_files_env_and_generation() {
+            use std::collections::HashMap;
+            let root = tempfile::tempdir().unwrap();
+            let stage =
+                crate::privileged::ProviderFilesStage::initialize(root.path().to_path_buf())
+                    .unwrap();
+            let published = root.path().join("providers");
+
+            let credentials = ProviderCredentialState::from_child_env_snapshot(
+                10,
+                HashMap::from([("TOKEN".to_string(), "v1".to_string())]),
+            );
+            let mut installed_generation = 0_u64;
+
+            // Publish initial generation with two managed files.
+            let initial_files = HashMap::from([
+                (
+                    "/run/openshell/providers/acme/a.toml".to_string(),
+                    "a = \"v1\"\n".to_string(),
+                ),
+                (
+                    "/run/openshell/providers/acme/b.toml".to_string(),
+                    "b = \"v1\"\n".to_string(),
+                ),
+            ]);
+            let current = credentials.child_environment_snapshot().unwrap();
+            let resp = apply_provider_environment_update(
+                &credentials,
+                &mut installed_generation,
+                current,
+                ProviderEnvironmentUpdate {
+                    generation: 1,
+                    revision: 11,
+                    provider_env: HashMap::from([("TOKEN".to_string(), "v1".to_string())]),
+                    provider_files: initial_files,
+                },
+                |files| stage.stage(files),
+                |staged, _| staged.commit().map(|_| ()),
+            );
+            assert_eq!(
+                resp,
+                Response::ProviderEnvironmentUpdated {
+                    revision: 11,
+                    generation: 1,
+                    applied: true,
+                }
+            );
+            assert_eq!(installed_generation, 1);
+
+            // Inject a failure while preparing the second file in the next generation.
+            // Both published files, child env, revision, and acknowledged generation
+            // must all remain unchanged.
+            let failing_files = HashMap::from([
+                (
+                    "/run/openshell/providers/acme/a.toml".to_string(),
+                    "a = \"partial\"\n".to_string(),
+                ),
+                (
+                    "/run/openshell/providers/acme/b.toml".to_string(),
+                    "b = \"partial\"\n".to_string(),
+                ),
+            ]);
+            let current = credentials.child_environment_snapshot().unwrap();
+            let mut writes = 0_usize;
+            let resp = apply_provider_environment_update(
+                &credentials,
+                &mut installed_generation,
+                current,
+                ProviderEnvironmentUpdate {
+                    generation: 2,
+                    revision: 12,
+                    provider_env: HashMap::from([("TOKEN".to_string(), "v2".to_string())]),
+                    provider_files: failing_files,
+                },
+                |files| {
+                    stage.stage_with_writer(files, |path, content| {
+                        writes += 1;
+                        if writes == 2 {
+                            return Err(io::Error::other("injected second-file failure"));
+                        }
+                        crate::privileged::write_readonly_file(path, content)
+                    })
+                },
+                |staged, _| staged.commit().map(|_| ()),
+            );
+            assert!(
+                matches!(
+                    resp,
+                    Response::Error {
+                        kind: BoundaryErrorKind::Process,
+                        ref message,
+                    } if message.contains("injected second-file failure")
+                ),
+                "unexpected response on staging failure: {resp:?}"
+            );
+            assert_eq!(installed_generation, 1);
+            let after_fail = credentials.child_environment_snapshot().unwrap();
+            assert_eq!(after_fail.revision, 11);
+            assert_eq!(
+                after_fail.environment.get("TOKEN").map(String::as_str),
+                Some("v1")
+            );
+            assert_eq!(
+                std::fs::read_to_string(published.join("acme/a.toml")).unwrap(),
+                "a = \"v1\"\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(published.join("acme/b.toml")).unwrap(),
+                "b = \"v1\"\n"
+            );
+
+            // A subsequent refresh succeeds atomically, including valid filenames that
+            // resemble staging names.
+            let next_files = HashMap::from([
+                (
+                    "/run/openshell/providers/acme/a.toml".to_string(),
+                    "a = \"v2\"\n".to_string(),
+                ),
+                (
+                    "/run/openshell/providers/acme/.a.toml.tmp".to_string(),
+                    "tmp-lookalike = true\n".to_string(),
+                ),
+                (
+                    "/run/openshell/providers/acme/.providers.next".to_string(),
+                    "next-lookalike = true\n".to_string(),
+                ),
+            ]);
+            let current = credentials.child_environment_snapshot().unwrap();
+            let resp = apply_provider_environment_update(
+                &credentials,
+                &mut installed_generation,
+                current,
+                ProviderEnvironmentUpdate {
+                    generation: 2,
+                    revision: 12,
+                    provider_env: HashMap::from([("TOKEN".to_string(), "v2".to_string())]),
+                    provider_files: next_files,
+                },
+                |files| stage.stage(files),
+                |staged, _| staged.commit().map(|_| ()),
+            );
+            assert_eq!(
+                resp,
+                Response::ProviderEnvironmentUpdated {
+                    revision: 12,
+                    generation: 2,
+                    applied: true,
+                }
+            );
+            assert_eq!(installed_generation, 2);
+            let after_success = credentials.child_environment_snapshot().unwrap();
+            assert_eq!(after_success.revision, 12);
+            assert_eq!(
+                after_success.environment.get("TOKEN").map(String::as_str),
+                Some("v2")
+            );
+            assert_eq!(
+                std::fs::read_to_string(published.join("acme/a.toml")).unwrap(),
+                "a = \"v2\"\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(published.join("acme/.a.toml.tmp")).unwrap(),
+                "tmp-lookalike = true\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(published.join("acme/.providers.next")).unwrap(),
+                "next-lookalike = true\n"
+            );
+            assert!(!published.join("acme/b.toml").exists());
+        }
     }
 }
 
@@ -11309,4 +11821,14 @@ pub fn run_boundary(
     _qualification: crate::RuntimeQualification,
 ) -> Result<(), String> {
     Err("boundary mode is supported only on Linux".to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_privileged_boundary(config_path: &Path, workload_root: &Path) -> Result<(), String> {
+    linux::run_privileged_boundary(config_path, workload_root)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_privileged_boundary(_config_path: &Path, _workload_root: &Path) -> Result<(), String> {
+    Err("privileged boundary mode is supported only on Linux".to_string())
 }
