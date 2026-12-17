@@ -142,11 +142,15 @@ TLS itself remains client-first; the TCP and TLS roles are reversed here.
 ## Install the example
 
 Run from the matching source checkout. Select a gateway/runtime image tag that
-contains the option and is available to the cluster's nodes:
+contains the option and is available to the cluster's nodes. Keep the values
+files from your base installation. Apply them first, the sidecar example next,
+and your current TLS and authentication overrides last:
 
 ```shell
 export OPENSHELL_TEST_KUBECONFIG=/path/to/disposable-kubeconfig
 export OPENSHELL_IMAGE_TAG=istio-sidecar-example
+export OPENSHELL_BASE_VALUES=/path/to/base-values.yaml
+export OPENSHELL_AUTH_VALUES=/path/to/auth-and-tls-values.yaml
 ISTIOD_IP=$(kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n istio-system \
   get service istiod -o jsonpath='{.spec.clusterIP}')
 
@@ -154,7 +158,9 @@ kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" apply \
   -f examples/istio-sidecar/deployment.yaml
 helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" upgrade --install openshell \
   deploy/helm/openshell -n openshell \
+  -f "$OPENSHELL_BASE_VALUES" \
   -f examples/istio-sidecar/values.yaml \
+  -f "$OPENSHELL_AUTH_VALUES" \
   --set-string "global.image.tag=$OPENSHELL_IMAGE_TAG" \
   --set-string 'gatewayConfig.openshell\.drivers\.kubernetes.trusted_sidecar.host_aliases.istiod\.istio-system\.svc='"$ISTIOD_IP" \
   --wait
@@ -162,13 +168,25 @@ helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" upgrade --install openshell \
 
 The tag applies to the gateway, supervisor, and sandbox runtime. Import
 source-built images into the cluster or supply private-registry overrides in an
-additional values file. Preserve the authentication configuration from the base
-setup if exposing the gateway beyond a local port-forward.
+additional values file. Helm gives later values files precedence: the final file
+must preserve your OIDC issuer and audience, client-CA settings, authentication
+mode, and any other TLS overrides. Keep Secret references in these files rather
+than inline credentials. If your base installation keeps these settings in one
+file, use that file for both variables.
+
+A port-forward changes how you reach the gateway; it does not bypass user
+authentication. Preserve the same authentication settings for local verification
+and use a CLI profile authenticated for that issuer and audience. Do not upgrade
+an existing release with only the sidecar example values.
 
 Inspect a generated workload and supervisor Pod. Confirm sidecar injection,
 proxy-only token mounts, and the expected image and numeric identities. When
 upgrading Istio, update the admission contract to match the injector's output;
-a mismatch fails admission.
+a mismatch fails admission. These capability restrictions apply to every injected
+container, including validation init containers. When enabling the option on an
+existing installation, the next sandbox start applies the current injection
+settings and hostname aliases to its stored workload template while preserving
+unrelated metadata.
 
 ## Verify with a real sandbox
 

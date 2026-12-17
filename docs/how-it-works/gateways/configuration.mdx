@@ -2025,7 +2025,11 @@ Private mounts in another container, extra token projections, shared process
 namespaces, and ephemeral containers fail workload admission. Kubernetes
 projected volumes are inherently read-only. Credential-free validation helpers
 may share the approved proxy image and identity, while workload identity checks
-and private-mount restrictions remain in force.
+and private-mount restrictions remain in force. All injected containers,
+including validation helpers, must run without privilege escalation or added
+Linux capabilities and must drop all capabilities. The driver also validates
+the dedicated supervisor's native credential volumes and mounts after injection,
+before staging bootstrap credentials.
 
 The contract does not install a mesh or grant network access. Operators own
 injection policy, control-plane connectivity, and version-specific settings.
