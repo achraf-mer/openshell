@@ -168,6 +168,14 @@ Expose its environments as `legacyPackages.<system>.tmachine-envs` (or the `envs
 - **One package-manager layer per environment:** a base that has one (`ubuntu-docker-rootful`, the Fedora Podman bases) can't take another. Building one with `mkPackageLayer` boots a VM inside the Nix build, so it needs KVM (or HVF on macOS) in the builder.
 - **Caching:** core's CI pushes core's bases and layers (for `x86_64-linux`) to the shared Cachix; inputs disks and container images aren't cached and come from their registries. Your own layers are built by your jobs, or by whichever Cachix you push to.
 
+## Add a base
+
+For a different machine or cluster setup, follow `ubuntu-k3s` under `bases` in
+[config.nix](config.nix). Set `machine` to the distro name, list its boot,
+optional package and runtime layers in order, and declare any image inputs.
+For a new distro, pin its cloud image in [images.nix](images.nix) and define
+its boot layer in [boot.nix](boot.nix). To extend an existing base, add a feature instead.
+
 ## Adding a feature
 
 A feature declares what it adds to an environment; the base's runtime decides how. It says nothing about which environments use it: whoever lists environments (core's `config.nix`, or another repository) picks the combinations.
@@ -219,6 +227,26 @@ Distro packages belong in the distro's package-manager layer (`packages.nix`): a
 
 1. **Boot-time unit in a layer.** Ship the package or script as a file and run it from a oneshot unit with `requiredBy = [ "tmachine-ready.target" ]`. It runs on every boot (session disks are discarded), so keep it fast and idempotent.
 2. **Environment `install` hook.** Give a feature an `install = { playbooks = [ ... ]; inputs = { ... }; vars = { ... }; }` (`vars` optional), as `features/middleware-http-hooks.nix` does. The playbooks run in a booted VM during the install step and can use `apt`, `dnf` or anything else. The result is cached in the install disk, which is rebuilt whenever the artifacts under test change. There is no cached equivalent for setup layers: work that must run in a VM is redone for each new build under test.
+
+## Add an installer
+
+Follow `binaries` or a `k3sInstaller` variant in [installers.nix](installers.nix).
+For k3s, list fixture playbooks, Helm values in application order and exported
+variables. Stage new charts, manifests and images in [runtimes/k3s.nix](runtimes/k3s.nix)
+with pinned sources in [guest-inputs.nix](guest-inputs.nix). Check that
+[openshell-k3s.yaml](ansible/playbooks/openshell-k3s.yaml) registers `openshell`.
+Publish [service settings](../support/README.md#environment-contract) under
+`/etc/openshell-test/env.d/`, one literal `OPENSHELL_TEST_<NAME>=<value>` per line.
+Try the combination [without the matrix](../runner/README.md#run-without-the-matrix).
+
+## Docker and Podman environments
+
+For `binaries`, stage a gateway with the Docker and Podman drivers compiled in,
+such as `openshelld` from [desktop](https://github.com/ai-openshell/desktop),
+at `artifacts/binaries/<gnu target>/openshell-gateway`. The CLI and sandbox
+binary go under `artifacts/binaries/<musl target>/`. Use `gatewayOverrideFile`
+for gateway drop-ins as in [config-push.nix](features/config-push.nix).
+k3s uses Helm values instead.
 
 ## Common commands
 
